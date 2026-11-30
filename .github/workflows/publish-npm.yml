@@ -2,18 +2,35 @@ name: Publish to npm
 
 # Manual only. Run it from the Actions tab against a release tag. It publishes
 # @vibeforge-systems/amqp-mcp-transport; package.json's publishConfig makes the scoped package public.
-# Requires the NPM_TOKEN repository secret, from an npm account that can publish to the
-# @vibeforge-systems scope. Tagging never publishes to npm; see release.yml.
+# Tagging never publishes to npm; see release.yml.
+#
+# Two ways to authenticate, chosen when you run it:
+#   token    the NPM_TOKEN secret, an npm token that can publish to the @vibeforge-systems scope.
+#            npm lets a package take a trusted publisher only once it exists, so the first
+#            publish uses this.
+#   trusted  npm trusted publishing (OIDC), with no stored secret. The trusted publisher on
+#            npmjs.com names this repository, this workflow file (publish-npm.yml) and the
+#            environment `npm`. Once it is set up, delete NPM_TOKEN.
+# The job runs in the `npm` environment, so that is where to require a reviewer: an npm release
+# cannot be taken back. A run against a tag uses the workflow file as it was at that tag.
 
 on:
   workflow_dispatch:
+    inputs:
+      auth:
+        description: "How to authenticate to npm: token (NPM_TOKEN) or trusted (OIDC)"
+        type: choice
+        options: [token, trusted]
+        default: token
 
 permissions: {}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # id-token: write lets npm sign a provenance statement tying the package to this run.
+    environment: npm
+    # id-token: write lets npm sign a provenance statement tying the package to this run, and
+    # authenticate in trusted mode.
     permissions:
       contents: read
       id-token: write
@@ -52,7 +69,18 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Publish
+      - name: Use npm 11 (trusted publishing needs 11.5.1 or later)
+        if: inputs.auth == 'trusted'
+        run: |
+          npm install --global npm@11.21.1
+          npm --version
+
+      - name: Publish with NPM_TOKEN
+        if: inputs.auth == 'token'
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish with trusted publishing
+        if: inputs.auth == 'trusted'
+        run: npm publish --provenance --access public

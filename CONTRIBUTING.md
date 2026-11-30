@@ -18,17 +18,13 @@ against a real broker, start one with `docker compose up -d`, as the
 
 ## Before you open a pull request
 
-Run what CI runs:
-
-```bash
-npm run lint
-npm run typecheck
-npm test
-npm run build
-npm run build:examples
-```
-
-CI runs the same checks, the tests on Node 22 and 24.
+There is no hosted CI. The repository's own merge bar, `.vibeforge/gate.sh` (declared in
+`.vibeforge/gates.yaml`), is the bar: `npm ci` arms git hooks that run its fast checks (lint,
+typecheck, secret scan) before each commit and the full bar before each push. The full bar is lint,
+typecheck, build, tests, the tests again at the SDK peer floor (SDK 1.17.1 with zod 3, in a
+throwaway worktree), the examples build, `npm audit` and secret scans. Run it yourself with
+`npm run gate`; `.vibeforge/gate.sh --explain <check>` says why a check exists. It runs on one Node
+version, yours; `engines.node` is `>=22`, so test on 22 and on 24 when a change could differ.
 
 ## What a change needs
 
