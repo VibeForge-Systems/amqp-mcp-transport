@@ -20,7 +20,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "build:examples": "tsc -p tsconfig.examples.json",
-    "prepare": "npm run build",
+    "prepare": "npm run build && node -e \"const fs=require('fs');if(!fs.existsSync('.git')){process.exit(0)}require('child_process').execFileSync('git',['config','core.hooksPath','.vibeforge/hooks'],{stdio:'inherit'})\"",
     "dev": "tsc -p tsconfig.build.json --watch",
     "clean": "rm -rf dist dist-examples",
     "typecheck": "tsc --noEmit -p tsconfig.json",
@@ -28,7 +28,8 @@
     "example:server": "npm run build:examples && node dist-examples/examples/server.js",
     "example:client": "npm run build:examples && node dist-examples/examples/client.js",
     "lint": "eslint \"src/**/*.ts\"",
-    "lint:fix": "eslint \"src/**/*.ts\" --fix"
+    "lint:fix": "eslint \"src/**/*.ts\" --fix",
+    "gate": ".vibeforge/gate.sh"
   },
   "keywords": [
     "mcp",

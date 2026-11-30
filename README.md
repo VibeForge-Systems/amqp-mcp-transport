@@ -3,7 +3,6 @@
 **Model Context Protocol over a message broker: client and server transports for AMQP 0-9.1 (RabbitMQ) that plug into the MCP TypeScript SDK, and a proposed binding that takes them to MCP 2026-07-28.**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![CI](https://github.com/VibeForge-Systems/amqp-mcp-transport/actions/workflows/ci.yml/badge.svg)](https://github.com/VibeForge-Systems/amqp-mcp-transport/actions/workflows/ci.yml)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](package.json)
 [![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](CHANGELOG.md)
 [![MCP SDK](https://img.shields.io/badge/%40modelcontextprotocol%2Fsdk-%3E%3D1.17.1_%3C2-6f42c1.svg)](package.json)
@@ -307,8 +306,9 @@ npm run typecheck
 npm run build        # dist/
 ```
 
-- **CI.** `.github/workflows/ci.yml` runs lint, the typecheck, the build, the tests on Node 22 and
-  24, and the examples build.
+- **The merge bar.** `.vibeforge/gate.sh` runs lint, the typecheck, the build, the tests, the tests
+  at the SDK peer floor, the examples build, a dependency audit and secret scans. `npm ci` arms git
+  hooks that run it before each commit and push. There is no hosted CI.
 - **Releases.** A `vX.Y.Z` tag builds, tests and packs the package, then publishes a GitHub Release
   with the tarball and its SHA-256 attached. Publishing to npm is a separate, manual workflow, with
   npm provenance.
