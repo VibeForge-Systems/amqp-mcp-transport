@@ -11,8 +11,19 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-30
+
+**Why a minor version.** Runtime behaviour and the wire format are unchanged, but two changes below
+can break a build or a configuration, and from 1.3.0 on such changes would normally wait for a
+major version. 2.0.0 is reserved for MCP 2026-07-28, so they ship here, named:
+- TypeScript only: the exported `AMQPConnection` type now carries amqplib 2's `Channel`. Code that
+  types a connection against `@types/amqplib` 0.10 needs amqplib 2's types or a cast. JavaScript
+  callers are not affected.
+- A connection URL with `heartbeat=0` now turns heartbeats off, where amqplib 0.10 took the
+  broker's suggestion (see the amqplib entry below).
+
 ### Changed
-- Node.js 22 or later is required (`engines.node`). Node 18 and 20 are past end-of-life; CI tests 22 and 24.
+- Node.js 22 or later is required (`engines.node`). Node 18 and 20 are past end-of-life.
 - `amqplib` is now `^2.3.1`, up from `^0.10.4`. It carries the fix for GHSA-37f9-7m79-6866 (frame handling: a broker-sent `frameMax` below the protocol minimum could make `publish` loop until memory ran out, and incoming frame sizes went unchecked), which the 0.10.x line never received. The advisory is not public yet; amqplib's CHANGELOG for v2.3.0 describes the fix. amqplib 2 bundles its own type declarations, so `@types/amqplib` is no longer a dependency: the published declarations import types from `amqplib`, and those imports now resolve against amqplib itself. Type-checking these declarations (`skipLibCheck: false`) needs `@types/node`, as amqplib's own bundled declarations do.
   - The exported `AMQPConnection` type's `createChannel()` now returns amqplib 2's `Channel`. Code that types a connection against `@types/amqplib` 0.10 needs amqplib 2's types or a cast. An application that also depends on amqplib 0.10 installs two copies of amqplib until it moves to 2.
   - amqplib marks two changes as breaking since 0.10 (its CHANGELOG has the full list): Node.js 18 or later (this package already requires 22), and `heartbeat: 0`, which now turns heartbeats off instead of accepting the broker's suggested value. This library sets no `heartbeat` option; only a connection URL that itself carries `heartbeat=0` behaves differently.
