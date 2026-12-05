@@ -16,6 +16,10 @@ from 1.3.0 on, breaking changes wait for a major version.
 - A prerelease tag (`vX.Y.Z-rc.1`) now makes a GitHub prerelease, never the repository's latest release,
   and `publish-npm.yml` publishes a prerelease under the `next` dist-tag, so `latest` only ever names a
   release. Neither changes the package.
+- `publish-npm.yml` can publish an existing GitHub release's tarball from main (`release: v1.3.0`), after
+  checking it against the release's `.sha256` and the name and version inside it. A release older than the
+  current `latest` goes to `release-X.Y`, so `latest` never moves backwards, and a version already on npm
+  is skipped.
 
 ## [1.4.0] - 2026-11-30
 
