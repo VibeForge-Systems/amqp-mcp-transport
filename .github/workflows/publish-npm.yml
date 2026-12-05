@@ -8,8 +8,10 @@ name: Publish to npm
 #                     the source at that tag. A run against a tag uses the workflow file as it was at
 #                     that tag.
 #   existing release  run it from main with `release` set to a tag (v1.3.0). It publishes the tarball
-#                     attached to that GitHub release, after checking it against the release's .sha256
-#                     and the name and version inside it. This is for releases whose tag predates this
+#                     attached to that GitHub release, after checking it against the sha256 pinned for
+#                     that tag in .github/release-checksums.txt on main, the release's own .sha256, and
+#                     the name and version inside it. Its provenance names this run on main, which
+#                     published the artifact; release.yml built it. This is for releases whose tag predates this
 #                     workflow (v1.3.0's own copy can neither see the `npm` environment nor sign
 #                     provenance). Nothing is rebuilt, so npm gets the exact artifact the release carries.
 #
@@ -62,8 +64,10 @@ jobs:
           RELEASE: ${{ inputs.release }}
         run: |
           if [ -n "${RELEASE}" ]; then
-            if ! printf '%s' "${RELEASE}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-              echo "::error::release must be a vX.Y.Z tag, not ${RELEASE}"
+            # Matched in bash, against the whole value: grep matches line by line, so a value with a
+            # newline could pass and then write a second variable into GITHUB_ENV.
+            if ! [[ "${RELEASE}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::release must be a single vX.Y.Z tag"
               exit 1
             fi
             if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
@@ -131,8 +135,24 @@ jobs:
             exit 1
           fi
           tgz="$(basename "${tgzs[0]}")"
+          # The release's own .sha256 sits beside the tarball, so whoever could replace one could
+          # replace both. The checksum that decides is the one pinned on main.
+          pinned="$(awk -v t="${TAG}" '$1 == t { print $2 }' "${GITHUB_WORKSPACE}/.github/release-checksums.txt")"
+          if ! [[ "${pinned}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::${TAG} has no pinned sha256 in .github/release-checksums.txt; add it on main first"
+            exit 1
+          fi
+          actual="$(sha256sum "${tgz}" | cut -d' ' -f1)"
+          if [ "${actual}" != "${pinned}" ]; then
+            echo "::error::${tgz} has sha256 ${actual}; main pins ${pinned}"
+            exit 1
+          fi
+          # The release's .sha256 must agree too, and name exactly this file.
           test -f "${tgz}.sha256" || { echo "::error::release ${TAG} has no ${tgz}.sha256"; exit 1; }
-          sha256sum -c "${tgz}.sha256"
+          if [ "$(cat "${tgz}.sha256")" != "${pinned}  ${tgz}" ]; then
+            echo "::error::${tgz}.sha256 does not read '<pinned sha256>  ${tgz}'"
+            exit 1
+          fi
           tar -xzOf "${tgz}" package/package.json > package.json
           name="$(node -p "require('./package.json').name")"
           version="$(node -p "require('./package.json').version")"

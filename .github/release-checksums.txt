@@ -1,0 +1,7 @@
+# Release tarballs that publish-npm.yml may publish in its existing-release mode (`release: vX.Y.Z`).
+# One line per release: the tag, then the sha256 of the .tgz attached to its GitHub release.
+# The job refuses a release that is not listed here, or whose tarball does not match, so a
+# replaced release asset cannot reach npm: adding a line is a reviewed change on main.
+#
+# v1.3.0: asset uploaded by release.yml run 42392802287 (tag commit a931370, 2026-11-07), unchanged since.
+v1.3.0 941581fdd71dcd12d67f58617184b25b23bfee194c7cebc0f12df5e060118b45
