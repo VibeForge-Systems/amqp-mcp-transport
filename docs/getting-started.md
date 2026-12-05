@@ -23,7 +23,8 @@ The snippets use top-level `await`, so run them as ES modules.
 npm install @vibeforge-systems/amqp-mcp-transport @modelcontextprotocol/sdk
 ```
 
-npm publication is pending. Until it lands, install a release tarball:
+The package is on npm with a provenance attestation. To pin an artifact instead of the registry,
+install the tarball attached to a GitHub release:
 
 ```bash
 npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.0/vibeforge-systems-amqp-mcp-transport-1.4.0.tgz @modelcontextprotocol/sdk

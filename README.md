@@ -63,12 +63,13 @@ resource, all through the broker. The RabbitMQ management UI is at <http://local
 npm install @vibeforge-systems/amqp-mcp-transport @modelcontextprotocol/sdk
 ```
 
-> **npm publication is pending.** Until it lands, install a release tarball, which npm records
-> with an integrity hash:
->
-> ```bash
-> npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.0/vibeforge-systems-amqp-mcp-transport-1.4.0.tgz @modelcontextprotocol/sdk
-> ```
+The package is published on npm with a provenance attestation, which `npm audit signatures` checks.
+Each [GitHub release](https://github.com/VibeForge-Systems/amqp-mcp-transport/releases) also carries the
+packed tarball and its sha256, for installs that pin an artifact instead of the registry:
+
+```bash
+npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.0/vibeforge-systems-amqp-mcp-transport-1.4.0.tgz @modelcontextprotocol/sdk
+```
 
 - **1.3.0 is the first release under the scoped name.** To track unreleased work, install `main` from GitHub:
   `npm install github:VibeForge-Systems/amqp-mcp-transport`. The `prepare` script builds it on
