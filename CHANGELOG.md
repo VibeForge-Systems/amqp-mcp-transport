@@ -17,6 +17,11 @@ from 1.3.0 on, breaking changes wait for a major version.
   and `publish-npm.yml` publishes a prerelease under the `next` dist-tag, so `latest` only ever names a
   release. Neither changes the package.
 
+## [1.4.0-rc.1] - 2026-12-05
+
+Release candidate for 1.4.0: a dry run of the release workflow, published as a GitHub prerelease only.
+Its content is 1.4.0's, below.
+
 ## [1.4.0] - 2026-11-30
 
 **Why a minor version.** Runtime behaviour and the wire format are unchanged, but two changes below
