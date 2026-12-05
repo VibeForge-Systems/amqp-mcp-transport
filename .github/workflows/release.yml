@@ -1,8 +1,10 @@
 name: Release
 
 # A version tag (vX.Y.Z) builds, tests and packs the package, then publishes a GitHub Release
-# with the packed tarball attached. It does NOT publish to npm: that is a separate, deliberate
-# step (publish-npm.yml), because an npm release cannot be taken back.
+# with the packed tarball attached. A prerelease tag (vX.Y.Z-rc.1) does the same and marks the
+# release a prerelease, so it never becomes the repository's latest release. Neither publishes to
+# npm: that is a separate, deliberate step (publish-npm.yml), because an npm release cannot be
+# taken back.
 #
 # The attached tarball is what consumers can pin instead of a registry or git dependency, e.g.
 #   "@vibeforge-systems/amqp-mcp-transport": "https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/vX.Y.Z/vibeforge-systems-amqp-mcp-transport-X.Y.Z.tgz"
@@ -82,6 +84,7 @@ jobs:
         with:
           name: ${{ github.ref_name }}
           body_path: release-notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ${{ env.TARBALL }}
             ${{ env.TARBALL }}.sha256
