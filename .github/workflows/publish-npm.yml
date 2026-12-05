@@ -1,8 +1,21 @@
 name: Publish to npm
 
-# Manual only. Run it from the Actions tab against a release tag. It publishes
-# @vibeforge-systems/amqp-mcp-transport; package.json's publishConfig makes the scoped package public.
-# Tagging never publishes to npm; see release.yml.
+# Manual only. It publishes @vibeforge-systems/amqp-mcp-transport; package.json's publishConfig makes the
+# scoped package public. Tagging never publishes to npm; see release.yml.
+#
+# Two modes:
+#   from a tag        run it against a vX.Y.Z tag with `release` empty. It installs, tests and publishes
+#                     the source at that tag. A run against a tag uses the workflow file as it was at
+#                     that tag.
+#   existing release  run it from main with `release` set to a tag (v1.3.0). It publishes the tarball
+#                     attached to that GitHub release, after checking it against the release's .sha256
+#                     and the name and version inside it. This is for releases whose tag predates this
+#                     workflow (v1.3.0's own copy can neither see the `npm` environment nor sign
+#                     provenance). Nothing is rebuilt, so npm gets the exact artifact the release carries.
+#
+# Dist-tags: a prerelease goes to `next`. A release goes to `latest` only when it is newer than the
+# current `latest`; an older one goes to `release-X.Y`, so publishing an old version never moves
+# `latest` backwards. A version already on npm is skipped.
 #
 # Two ways to authenticate, chosen when you run it:
 #   token    the NPM_TOKEN secret, an npm token that can publish to the @vibeforge-systems scope.
@@ -12,7 +25,7 @@ name: Publish to npm
 #            npmjs.com names this repository, this workflow file (publish-npm.yml) and the
 #            environment `npm`. Once it is set up, delete NPM_TOKEN.
 # The job runs in the `npm` environment, so that is where to require a reviewer: an npm release
-# cannot be taken back. A run against a tag uses the workflow file as it was at that tag.
+# cannot be taken back.
 
 on:
   workflow_dispatch:
@@ -22,26 +35,51 @@ on:
         type: choice
         options: [token, trusted]
         default: token
+      release:
+        description: "Publish this existing GitHub release's tarball (e.g. v1.3.0), running from main. Leave empty to publish the tag this run is on."
+        type: string
+        required: false
+        default: ""
 
 permissions: {}
+
+env:
+  PACKAGE: "@vibeforge-systems/amqp-mcp-transport"
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     environment: npm
     # id-token: write lets npm sign a provenance statement tying the package to this run, and
-    # authenticate in trusted mode.
+    # authenticate in trusted mode. contents: read lets the existing-release mode download assets.
     permissions:
       contents: read
       id-token: write
 
     steps:
-      - name: Must run against a version tag
+      - name: Choose the mode
+        env:
+          RELEASE: ${{ inputs.release }}
         run: |
-          case "${GITHUB_REF}" in
-            refs/tags/v*) ;;
-            *) echo "::error::run this workflow against a vX.Y.Z tag, not ${GITHUB_REF}"; exit 1 ;;
-          esac
+          if [ -n "${RELEASE}" ]; then
+            if ! printf '%s' "${RELEASE}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::release must be a vX.Y.Z tag, not ${RELEASE}"
+              exit 1
+            fi
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "::error::publish an existing release from main, not ${GITHUB_REF}"
+              exit 1
+            fi
+            echo "MODE=release" >> "$GITHUB_ENV"
+            echo "TAG=${RELEASE}" >> "$GITHUB_ENV"
+          else
+            case "${GITHUB_REF}" in
+              refs/tags/v*) ;;
+              *) echo "::error::run this workflow against a vX.Y.Z tag, or from main with release set; not ${GITHUB_REF}"; exit 1 ;;
+            esac
+            echo "MODE=tag" >> "$GITHUB_ENV"
+            echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          fi
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,38 +93,92 @@ jobs:
           # No `cache:` on the publish path: a poisoned dependency cache would ship to npm.
           registry-url: "https://registry.npmjs.org"
 
+      # ---- from a tag --------------------------------------------------------------------------------
+
       - name: Tag must match package.json version
+        if: env.MODE == 'tag'
         run: |
           version="$(node -p "require('./package.json').version")"
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${version}"
+          if [ "${TAG}" != "v${version}" ]; then
+            echo "::error::tag ${TAG} does not match package.json version ${version}"
             exit 1
           fi
-          # npm refuses to publish a prerelease without an explicit dist-tag; it goes to `next`,
-          # so `latest` only ever names a release.
-          case "${version}" in
-            *-*) echo "DIST_TAG=next" >> "$GITHUB_ENV" ;;
-            *) echo "DIST_TAG=latest" >> "$GITHUB_ENV" ;;
-          esac
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "TARGET=." >> "$GITHUB_ENV"
 
       - name: Install dependencies
+        if: env.MODE == 'tag'
         run: npm ci
 
       - name: Run tests
+        if: env.MODE == 'tag'
         run: npm test
 
+      # ---- existing release --------------------------------------------------------------------------
+
+      - name: Download and check the release tarball
+        if: env.MODE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-asset
+          cd release-asset
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern '*.tgz' --pattern '*.tgz.sha256'
+          shopt -s nullglob
+          tgzs=(./*.tgz)
+          if [ "${#tgzs[@]}" != "1" ]; then
+            echo "::error::release ${TAG} must carry exactly one .tgz, found ${#tgzs[@]}"
+            exit 1
+          fi
+          tgz="$(basename "${tgzs[0]}")"
+          test -f "${tgz}.sha256" || { echo "::error::release ${TAG} has no ${tgz}.sha256"; exit 1; }
+          sha256sum -c "${tgz}.sha256"
+          tar -xzOf "${tgz}" package/package.json > package.json
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          if [ "${name}" != "${PACKAGE}" ] || [ "${TAG}" != "v${version}" ]; then
+            echo "::error::${tgz} holds ${name}@${version}; expected ${PACKAGE} at ${TAG}"
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "TARGET=./release-asset/${tgz}" >> "$GITHUB_ENV"
+
+      # ---- both --------------------------------------------------------------------------------------
+
+      - name: Skip a version already on npm, and choose the dist-tag
+        id: plan
+        run: |
+          if [ "$(npm view "${PACKAGE}@${VERSION}" version 2>/dev/null)" = "${VERSION}" ]; then
+            echo "::notice::${PACKAGE}@${VERSION} is already on npm; nothing to publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          latest="$(npm view "${PACKAGE}" dist-tags.latest 2>/dev/null || true)"
+          DIST_TAG="$(VERSION="${VERSION}" LATEST="${latest}" node -e '
+            const { VERSION: v, LATEST: latest } = process.env
+            const parse = (s) => s.split("-")[0].split(".").map(Number)
+            if (v.includes("-")) { console.log("next"); process.exit(0) }
+            if (!latest) { console.log("latest"); process.exit(0) }
+            const [a, b] = [parse(v), parse(latest)]
+            const newer = a[0] !== b[0] ? a[0] > b[0] : a[1] !== b[1] ? a[1] > b[1] : a[2] > b[2]
+            console.log(newer ? "latest" : "release-" + a[0] + "." + a[1])
+          ')"
+          echo "Publishing ${PACKAGE}@${VERSION} under ${DIST_TAG} (current latest: ${latest:-none})"
+          echo "DIST_TAG=${DIST_TAG}" >> "$GITHUB_ENV"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Use npm 11 (trusted publishing needs 11.5.1 or later)
-        if: inputs.auth == 'trusted'
+        if: inputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
         run: |
           npm install --global npm@11.21.1
           npm --version
 
       - name: Publish with NPM_TOKEN
-        if: inputs.auth == 'token'
-        run: npm publish --provenance --access public --tag "${DIST_TAG}"
+        if: inputs.auth == 'token' && steps.plan.outputs.skip != 'true'
+        run: npm publish "${TARGET}" --provenance --access public --tag "${DIST_TAG}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish with trusted publishing
-        if: inputs.auth == 'trusted'
-        run: npm publish --provenance --access public --tag "${DIST_TAG}"
+        if: inputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
+        run: npm publish "${TARGET}" --provenance --access public --tag "${DIST_TAG}"
