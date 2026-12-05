@@ -11,6 +11,12 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+### Release tooling
+
+- A prerelease tag (`vX.Y.Z-rc.1`) now makes a GitHub prerelease, never the repository's latest release,
+  and `publish-npm.yml` publishes a prerelease under the `next` dist-tag, so `latest` only ever names a
+  release. Neither changes the package.
+
 ## [1.4.0] - 2026-11-30
 
 **Why a minor version.** Runtime behaviour and the wire format are unchanged, but two changes below
