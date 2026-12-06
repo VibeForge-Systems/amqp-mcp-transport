@@ -11,13 +11,28 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-06
+
+A documentation release. The library's code, its runtime dependencies and the wire format are
+unchanged from 1.4.0. npm shows the README packed into the latest version, so this release is what
+updates the package page on npmjs.com.
+
+### Documentation
+
+- README and `docs/getting-started.md`: the Install sections say the package is on npm with a
+  provenance attestation, instead of saying npm publication is pending. The GitHub release tarball
+  and its sha256 stay as the pinned alternative.
+- README: MCP Open Discovery is no longer linked, because its repository is not public; a link
+  there led readers to a 404.
+
 ### Release tooling
 
 - A prerelease tag (`vX.Y.Z-rc.1`) now makes a GitHub prerelease, never the repository's latest release,
   and `publish-npm.yml` publishes a prerelease under the `next` dist-tag, so `latest` only ever names a
   release. Neither changes the package.
 - `publish-npm.yml` can publish an existing GitHub release's tarball from main (`release: v1.3.0`), after
-  checking it against the release's `.sha256` and the name and version inside it. A release older than the
+  checking it against the sha256 pinned for that tag in `.github/release-checksums.txt` on main, the release's
+  own `.sha256`, and the name and version inside it. A release older than the
   current `latest` goes to `release-X.Y`, so `latest` never moves backwards, and a version already on npm
   is skipped.
 
