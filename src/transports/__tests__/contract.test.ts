@@ -716,6 +716,91 @@ describe('runtime recovery', () => {
         await runtime.stop();
     });
 
+    // A transport whose start() always rejects and whose close() reports the close, as
+    // AMQPServerTransport's does. Before the fix the failed attach's own close scheduled
+    // the retry, so the status read 'idle' between attempts and the first two delays
+    // were both recoveryRetryInterval.
+    describe('while the broker stays down', () => {
+        beforeEach(() => { jest.useFakeTimers(); });
+        afterEach(() => { jest.useRealTimers(); });
+
+        function alwaysDown(runtime: AmqpServerRuntime): { attempts: () => number } {
+            let attempts = 0;
+            runtime._transportFactory = () => {
+                const transport: RuntimeManagedTransport = {
+                    async start() {
+                        attempts += 1;
+                        throw new Error(`broker unavailable (${attempts})`);
+                    },
+                    async close() { transport.ontransportclosed?.(new Error('closed')); },
+                    getStatus: () => fakeStatus(false),
+                };
+                return transport;
+            };
+            return { attempts: () => attempts };
+        }
+
+        // The delay of the retry now pending, read from the status.
+        function pendingDelay(runtime: AmqpServerRuntime): number {
+            const next = runtime.getStatus().recovery?.nextRetryAt;
+            expect(next).toBeDefined();
+            return Date.parse(next!) - Date.now();
+        }
+
+        it('reads waiting between attempts, and each delay grows by the multiplier up to the cap', async () => {
+            const runtime = new AmqpServerRuntime({ logger: silentLogger() });
+            const broker = alwaysDown(runtime);
+            const result = await runtime.start({ create: async () => createMockServer() as any }, {
+                ...runtimeConfig,
+                recoveryRetryInterval: 100,
+                recoveryBackoffMultiplier: 2,
+                recoveryMaxRetryInterval: 1000,
+                recoveryMaxRetries: -1,
+            });
+            expect(result.started).toBe(false);
+
+            const delays: number[] = [];
+            const states: Array<string | undefined> = [];
+            for (let i = 0; i < 6; i += 1) {
+                states.push(runtime.getStatus().recovery?.state);
+                const delay = pendingDelay(runtime);
+                delays.push(delay);
+                await jest.advanceTimersByTimeAsync(delay);
+            }
+
+            expect(states).toEqual(['waiting', 'waiting', 'waiting', 'waiting', 'waiting', 'waiting']);
+            expect(delays).toEqual([100, 200, 400, 800, 1000, 1000]);
+            expect(broker.attempts()).toBe(7); // the start, then one per retry
+            const recovery = runtime.getStatus().recovery!;
+            expect(recovery.retryCount).toBe(6);
+            expect(recovery.lastError).toBe('broker unavailable (7)');
+            await runtime.stop();
+        });
+
+        it('records the start failure as the last error, and stops after maxRetries', async () => {
+            const runtime = new AmqpServerRuntime({ logger: silentLogger() });
+            alwaysDown(runtime);
+            await runtime.start({ create: async () => createMockServer() as any }, {
+                ...runtimeConfig,
+                recoveryRetryInterval: 100,
+                recoveryBackoffMultiplier: 2,
+                recoveryMaxRetryInterval: 1000,
+                recoveryMaxRetries: 2,
+            });
+            expect(runtime.getStatus().recovery).toMatchObject({ state: 'waiting', lastError: 'broker unavailable (1)' });
+
+            await jest.advanceTimersByTimeAsync(100);
+            expect(runtime.getStatus().recovery).toMatchObject({ state: 'waiting', retryCount: 1 });
+            expect(pendingDelay(runtime)).toBe(200);
+
+            await jest.advanceTimersByTimeAsync(200);
+            expect(runtime.getStatus().recovery).toMatchObject({ state: 'stopped', retryCount: 2, nextRetryAt: undefined });
+            await jest.advanceTimersByTimeAsync(10_000);
+            expect(runtime.getStatus().recovery?.retryCount).toBe(2);
+            await runtime.stop();
+        });
+    });
+
     it('reports disabled without connecting when the config is disabled', async () => {
         const runtime = new AmqpServerRuntime();
         const create = jest.fn();

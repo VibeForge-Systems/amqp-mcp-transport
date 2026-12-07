@@ -27,7 +27,7 @@ The package is on npm with a provenance attestation. To pin an artifact instead 
 install the tarball attached to a GitHub release:
 
 ```bash
-npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.1/vibeforge-systems-amqp-mcp-transport-1.4.1.tgz @modelcontextprotocol/sdk
+npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.2/vibeforge-systems-amqp-mcp-transport-1.4.2.tgz @modelcontextprotocol/sdk
 ```
 
 To track unreleased work, install `main` from GitHub instead:

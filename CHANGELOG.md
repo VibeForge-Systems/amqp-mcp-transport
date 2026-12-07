@@ -11,6 +11,23 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-07
+
+A fix to `AmqpServerRuntime`'s recovery. The client and server transports, the runtime's API and
+the wire format are unchanged from 1.4.1.
+
+### Fixed
+
+- **`AmqpServerRuntime` reads `waiting` while a retry is pending, and its backoff grows from the
+  first retry.** When a recovery attempt failed, closing the transport that had failed to attach
+  scheduled the next retry itself, before the delay grew. The attempt's own status update then set
+  the state back to `idle`. So `getStatus().recovery.state` read `idle` between attempts, though
+  `nextRetryAt` was right, and the first two delays were both `recoveryRetryInterval`: with the
+  defaults 30 s, 30 s, 45 s, 67.5 s instead of 30 s, 45 s, 67.5 s. Now only the closing of the
+  transport the runtime adopted schedules recovery, and a status update that records an error keeps
+  the state. After a failed `start()`, `lastError` is that failure's message, not the close's. The
+  fault was present since 1.2.0.
+
 ## [1.4.1] - 2026-12-06
 
 A documentation release. The library's code, its runtime dependencies and the wire format are
