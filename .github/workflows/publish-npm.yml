@@ -1,12 +1,19 @@
 name: Publish to npm
 
-# Manual only. It publishes @vibeforge-systems/amqp-mcp-transport; package.json's publishConfig makes the
-# scoped package public. Tagging never publishes to npm; see release.yml.
+# Publishes @vibeforge-systems/amqp-mcp-transport; package.json's publishConfig makes the scoped package
+# public. It runs in two ways:
+#   on a tag push     with the repository variable NPM_PUBLISH set to `token` or `trusted`, pushing a
+#                     vX.Y.Z tag publishes it, but only once release.yml's run for the same commit and
+#                     tag has succeeded, so npm never carries a version the GitHub releases page does
+#                     not. With NPM_PUBLISH unset, a tag push publishes nothing, and the run summary
+#                     says so.
+#   by hand           Actions > Publish to npm > Run workflow, choosing `auth` and, optionally,
+#                     `release` (below).
 #
 # Two modes:
-#   from a tag        run it against a vX.Y.Z tag with `release` empty. It installs, tests and publishes
-#                     the source at that tag. A run against a tag uses the workflow file as it was at
-#                     that tag.
+#   from a tag        on a tag push, or run by hand against a vX.Y.Z tag with `release` empty. It
+#                     installs, tests and publishes the source at that tag. A run against a tag uses
+#                     the workflow file as it was at that tag.
 #   existing release  run it from main with `release` set to a tag (v1.3.0). It publishes the tarball
 #                     attached to that GitHub release, after checking it against the sha256 pinned for
 #                     that tag in .github/release-checksums.txt on main, the release's own .sha256, and
@@ -19,7 +26,7 @@ name: Publish to npm
 # current `latest`; an older one goes to `release-X.Y`, so publishing an old version never moves
 # `latest` backwards. A version already on npm is skipped.
 #
-# Two ways to authenticate, chosen when you run it:
+# Two ways to authenticate: by hand, the `auth` input; on a tag push, the NPM_PUBLISH variable.
 #   token    the NPM_TOKEN secret, an npm token that can publish to the @vibeforge-systems scope.
 #            npm lets a package take a trusted publisher only once it exists, so the first
 #            publish uses this.
@@ -30,6 +37,9 @@ name: Publish to npm
 # cannot be taken back.
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       auth:
@@ -45,11 +55,78 @@ on:
 
 permissions: {}
 
+# A tag push and a run by hand for the same tag wait for each other instead of racing to publish.
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   PACKAGE: "@vibeforge-systems/amqp-mcp-transport"
 
 jobs:
+  # Decides, with no secret and outside the `npm` environment, whether and how to publish. On a tag
+  # push it also waits for the GitHub Release of that tag.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+    outputs:
+      auth: ${{ steps.auth.outputs.auth }}
+    steps:
+      - name: Choose how to authenticate
+        id: auth
+        env:
+          EVENT: ${{ github.event_name }}
+          AUTH_INPUT: ${{ inputs.auth }}
+          NPM_PUBLISH: ${{ vars.NPM_PUBLISH }}
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ]; then auth="${AUTH_INPUT}"; else auth="${NPM_PUBLISH}"; fi
+          case "${auth}" in
+            token | trusted)
+              echo "auth=${auth}" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "auth=" >> "$GITHUB_OUTPUT"
+              {
+                echo "### npm publish skipped"
+                echo
+                echo "The repository variable \`NPM_PUBLISH\` is not \`token\` or \`trusted\`, so this tag was not published to npm."
+                echo "Set it, or run this workflow by hand against the tag."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::npm publish skipped: NPM_PUBLISH is not set"
+              ;;
+          esac
+
+      # release.yml runs on the same push. Publishing waits for its run on this commit and tag, and
+      # publishes nothing unless that run succeeded.
+      - name: Wait for the GitHub Release of this tag
+        if: github.event_name == 'push' && steps.auth.outputs.auth != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 90); do
+            run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs?head_sha=${GITHUB_SHA}&event=push&per_page=20" \
+              | jq -r --arg tag "${GITHUB_REF_NAME}" \
+                '[.workflow_runs[] | select(.head_branch == $tag)][0] | "\(.status // "missing") \(.conclusion // "")"')"
+            case "${run}" in
+              "completed success")
+                echo "release.yml succeeded for this tag"
+                exit 0
+                ;;
+              completed*)
+                echo "::error::release.yml ended '${run#completed }' for this tag; nothing was published"
+                exit 1
+                ;;
+            esac
+            sleep 20
+          done
+          echo "::error::release.yml did not finish for this tag within 30 minutes; nothing was published"
+          exit 1
+
   publish:
+    needs: gate
+    if: needs.gate.outputs.auth != ''
     runs-on: ubuntu-latest
     environment: npm
     # id-token: write lets npm sign a provenance statement tying the package to this run, and
@@ -188,17 +265,17 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Use npm 11 (trusted publishing needs 11.5.1 or later)
-        if: inputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
+        if: needs.gate.outputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
         run: |
           npm install --global npm@11.21.1
           npm --version
 
       - name: Publish with NPM_TOKEN
-        if: inputs.auth == 'token' && steps.plan.outputs.skip != 'true'
+        if: needs.gate.outputs.auth == 'token' && steps.plan.outputs.skip != 'true'
         run: npm publish "${TARGET}" --provenance --access public --tag "${DIST_TAG}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish with trusted publishing
-        if: inputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
+        if: needs.gate.outputs.auth == 'trusted' && steps.plan.outputs.skip != 'true'
         run: npm publish "${TARGET}" --provenance --access public --tag "${DIST_TAG}"
