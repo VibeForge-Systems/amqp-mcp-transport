@@ -11,6 +11,15 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+### Release tooling
+
+- A release tag now publishes to npm by itself, as amqp-mcp-edge's does, once the repository variable
+  `NPM_PUBLISH` is `token` or `trusted`. The same tag push that starts `release.yml` starts
+  `publish-npm.yml`, which waits for that `release.yml` run on the same commit and tag to succeed
+  before it publishes, so npm never carries a version the GitHub releases page does not. With
+  `NPM_PUBLISH` unset, a tag publishes nothing and the run summary says so. Running the workflow by
+  hand works as before. Neither changes the package.
+
 ## [1.4.1] - 2026-12-06
 
 A documentation release. The library's code, its runtime dependencies and the wire format are
