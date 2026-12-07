@@ -111,9 +111,15 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
         });
 
         transport.ontransportclosed = (error?: Error) => {
-            if (this.transport === transport) {
-                this.transport = null;
+            // Only the adopted transport's closing means the endpoint went away. A
+            // transport whose attach failed is closed by attachTransport's own catch,
+            // and the caller of attachTransport schedules the retry: letting this
+            // handler schedule it too armed the timer with the delay not yet grown,
+            // and the caller's status update then read 'idle' over the 'waiting'.
+            if (this.transport !== transport) {
+                return;
             }
+            this.transport = null;
             if (this.stopping) {
                 return;
             }
@@ -123,12 +129,14 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
         return transport;
     }
 
+    // Keeps the current state unless `overrides` sets one: an update that only
+    // records an error must not report 'idle' while a retry is pending.
     private updateRecoveryStatus(overrides: Partial<AmqpRecoveryStatus>): void {
         const recoveryConfig = this.getRecoveryConfig();
         this.recoveryStatus = {
             ...this.recoveryStatus,
             enabled: recoveryConfig.enabled,
-            state: recoveryConfig.enabled ? 'idle' : 'disabled',
+            state: recoveryConfig.enabled ? this.recoveryStatus.state : 'disabled',
             retryCount: this.recoveryAttempt,
             maxRetries: recoveryConfig.maxRetries,
             retryIntervalMs: recoveryConfig.retryInterval,
@@ -275,7 +283,7 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
         this.config = config;
         this.stopping = false;
         this.recoveryDelay = this.getRecoveryConfig().retryInterval;
-        this.updateRecoveryStatus({});
+        this.updateRecoveryStatus({ state: this.getRecoveryConfig().enabled ? 'idle' : 'disabled' });
 
         try {
             await this.attachTransport(config);
