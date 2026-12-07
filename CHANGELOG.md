@@ -52,6 +52,20 @@ The I/O layer under the coming `serveAmqp`, `AmqpClientTransport` and `AmqpServe
   redelivers unacked requests, and acks from the lost generation become no-ops. `close()` gives up
   waiting for an unresponsive broker after a bounded time.
 
+### 2.0.0 line: conformance pins P1-P12
+
+The definition of done for the 2.0.0 line: plan §8's twelve pins, mapped to BINDING §13.3, in
+`src/__tests__/conformance/`.
+
+- **Running now.** The unit-level pins run against binding-core: P1, P4 and P11 (their unit cases),
+  and P2, P3, P7 and P8. A catalogue test checks the pin-to-clause mapping against BINDING.md
+  §13.3 itself, and checks that each pin has a test at every level it declares.
+- **Pending.** The broker-level pins (P1, P4, P11 and P12 on one instance) and the two-instance pins
+  (P5, P6, P9, P10 and P1's pool case) are written out in full, against a raw wire client and a
+  server-fixture contract. They show as `todo` until the link they need is built, and they run from
+  the pull request that builds it.
+- **Merge bar.** A new check, `two-instance` (`npm run test:pool`), runs the two-instance pins.
+
 ### Release tooling
 
 - A release tag now publishes to npm by itself, as amqp-mcp-edge's does, once the repository variable

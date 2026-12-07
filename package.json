@@ -36,6 +36,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "jest",
     "test:integration": "jest -c jest.integration.config.js",
+    "test:pool": "jest -c jest.pool.config.js",
     "example:legacy-server": "npm run build:examples && node dist-examples/examples/legacy/server.js",
     "example:legacy-client": "npm run build:examples && node dist-examples/examples/legacy/client.js",
     "lint": "eslint \"src/**/*.ts\"",

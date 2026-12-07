@@ -357,6 +357,24 @@ checks:
     run: |
       npm run test:integration
 
+  - id: two-instance
+    desc: the two-instance conformance pins (P5, P6, P9, P10, P1's pool case) on one broker
+    stage: push
+    probe: test "$(docker inspect -f '{{.State.Running}}' "${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}" 2>/dev/null)" = true
+    install: ".vibeforge/rabbitmq.sh up (or export VF_RABBITMQ_CONTAINER to name a running RabbitMQ 4.x container)"
+    timeout: 900
+    why: |
+      A pool of one instance passes tests that a pool of two fails: a double
+      answer, a change event that never crosses instances, a redelivery after
+      a crash, a requestState key that differs per instance (BINDING §6.2
+      item 3). These pins start two server-instance processes on the same
+      broker (src/__tests__/conformance/pool.pool.test.ts, jest.pool.config.js).
+      A pin whose subject is not built yet runs as a Jest `todo` naming what it
+      waits for (conformance/harness.ts BUILT); it is reported, never counted
+      as a pass, and the link that builds its subject turns it on.
+    run: |
+      npm run test:pool
+
   - id: sdk-range
     desc: typecheck and unit tests on the newest @modelcontextprotocol 2.x the peer range admits
     stage: push

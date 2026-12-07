@@ -24,6 +24,7 @@ export default {
     '**/__tests__/**/*.test.ts'
   ],
   // Tests that need a live RabbitMQ 4.x are named *.int.test.ts and run with
-  // `npm run test:integration` (jest.integration.config.js), not here.
-  testPathIgnorePatterns: ['/node_modules/', '\\.int\\.test\\.ts$']
+  // `npm run test:integration` (jest.integration.config.js); the two-instance
+  // conformance pins are *.pool.test.ts (jest.pool.config.js). Neither runs here.
+  testPathIgnorePatterns: ['/node_modules/', '\\.int\\.test\\.ts$', '\\.pool\\.test\\.ts$']
 };
