@@ -4,19 +4,25 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/version-1.4.1-blue.svg)](CHANGELOG.md)
-[![MCP SDK](https://img.shields.io/badge/%40modelcontextprotocol%2Fsdk-%3E%3D1.17.1_%3C2-6f42c1.svg)](package.json)
+[![Version](https://img.shields.io/badge/main-2.0.0--alpha.0-blue.svg)](CHANGELOG.md)
+[![MCP SDK](https://img.shields.io/badge/%40modelcontextprotocol%2Fserver-%5E2.4.0-6f42c1.svg)](package.json)
 
 `@vibeforge-systems/amqp-mcp-transport` lets an MCP client and an MCP server talk through RabbitMQ
 instead of over a direct HTTP or stdio connection. Hand `AMQPServerTransport` to an `McpServer` and
 `AMQPClientTransport` to a `Client`, and the SDK does the rest. Every message stays a plain JSON-RPC
 2.0 object on the wire. Routing and correlation live in AMQP message properties.
 
-> **1.x serves the 2025-era protocol** through `@modelcontextprotocol/sdk` v1.
-> MCP Open Discovery (see [Used by](#used-by)) uses it
-> as its AMQP transport. **2.0.0, in development, will implement MCP 2026-07-28.** Its wire format
-> is specified in [docs/BINDING.md](docs/BINDING.md), a VibeForge Systems proposal. Its first piece, binding-core, ships in
-> 1.3.0 as `@vibeforge-systems/amqp-mcp-transport/binding`.
+> **Two lines.**
+> - **1.x** serves the 2025-era protocol through `@modelcontextprotocol/sdk` v1. It is what
+>   `npm install` gives you today, and what MCP Open Discovery (see [Used by](#used-by)) uses as its
+>   AMQP transport. It is maintained on the
+>   [`release/1.x`](https://github.com/VibeForge-Systems/amqp-mcp-transport/tree/release/1.x) branch.
+>   **The rest of this README describes 1.x.**
+> - **2.0.0**, on `main` and in development, implements MCP 2026-07-28 on
+>   `@modelcontextprotocol/server`, `client` and `core` 2.x. Its wire format is specified in
+>   [docs/BINDING.md](docs/BINDING.md), a VibeForge Systems proposal. Its first piece, binding-core,
+>   has shipped since 1.3.0 as `@vibeforge-systems/amqp-mcp-transport/binding`. Nothing on `main` is
+>   published until 2.0.0 is ready.
 
 ---
 
@@ -48,8 +54,8 @@ npm install                  # also builds the package, via the prepare script
 docker compose up -d         # RabbitMQ on localhost:5672, user admin, password admin123
 export AMQP_URL=amqp://admin:admin123@localhost:5672
 
-npm run example:server       # terminal 1
-npm run example:client       # terminal 2, with the same AMQP_URL
+npm run example:legacy-server   # terminal 1
+npm run example:legacy-client   # terminal 2, with the same AMQP_URL
 ```
 
 The client lists the example server's tools, resources and prompts, calls a tool and reads a
@@ -205,7 +211,8 @@ All traffic goes through one durable topic exchange, `${exchangeName}.mcp.routin
   warning the first time its strategy leaves a namespace.
 
 [docs/TRANSPORT_CONTRACT.md](docs/TRANSPORT_CONTRACT.md) is the normative statement of all of this.
-`src/transports/__tests__/contract.test.ts` pins each clause by number.
+`src/legacy/transports/__tests__/contract.test.ts` pins each clause by number (on `release/1.x`, the
+same file is under `src/transports/`).
 
 ---
 
@@ -301,23 +308,30 @@ Discovery's registry of signed plugins.
 
 ```bash
 npm install
-npm test             # Jest; the tests inject a fake connection, so no broker is needed
+npm test                    # the unit suite; it injects fakes, so no broker is needed
+.vibeforge/rabbitmq.sh up   # a local RabbitMQ 4.x container for the integration suite
+npm run test:integration    # the *.int.test.ts files, against that broker
 npm run lint
 npm run typecheck
-npm run build        # dist/
+npm run build               # dist/
 ```
 
-- **The merge bar.** `.vibeforge/gate.sh` runs lint, the typecheck, the build, the tests, the tests
-  at the SDK peer floor, the examples build, a dependency audit and secret scans. `npm ci` arms git
-  hooks that run it before each commit and push. There is no hosted CI.
+- **The merge bar.** `.vibeforge/gate.sh` runs lint, the typecheck, the package-shape and tarball
+  checks, the build, the unit suite, the integration suite against RabbitMQ 4.x (health-checked with
+  `rabbitmq-diagnostics -q ping`), the type check and unit suite on the newest SDK 2.x the peer range
+  admits, the examples build, a dependency audit and secret scans. `npm ci` arms git hooks that run
+  it before each commit and push. There is no hosted CI.
 - **Releases.** A `vX.Y.Z` tag builds, tests and packs the package, then publishes a GitHub Release
   with the tarball and its SHA-256 attached. Publishing to npm is a separate, manual workflow, with
   npm provenance.
 
 ```text
-src/transports/   the 1.x client and server transports, AmqpServerRuntime and utilities
+src/index.ts      the v2 entry point (serveAmqp, AmqpClientTransport; in development)
 src/binding/      binding-core, exported as /binding
-examples/         the client and server behind npm run example:*
+src/bus/          AmqpServerEventBus, exported as /bus (in development)
+src/testing/      test support, exported as /testing (in development)
+src/legacy/       the 1.x transports, kept as source for the legacy-era path; not built or shipped
+examples/legacy/  the 1.x client and server behind npm run example:legacy-*
 docs/             the documents above; docs/history/ holds the dated records
 ```
 

@@ -1,7 +1,8 @@
 # AMQP transport contract (v1.x)
 
 - **Status:** Normative for 1.x of this package. The tests in
-  `src/transports/__tests__/contract.test.ts` carry each clause by number.
+  `src/legacy/transports/__tests__/contract.test.ts` (`src/transports/` on `release/1.x`) carry each
+  clause by number.
 - **Origin:** This is MCP Open Discovery's ratified AMQP extension-transport contract (its
   `docs/AMQP_SESSION_MODEL.md` §6, ratified 2026-08-19), with three changes:
   1. It adds the client-side rules that contract did not need, because Open Discovery ships no

@@ -1,35 +1,20 @@
 /**
- * @vibeforge-systems/amqp-mcp-transport: MCP client and server transports
- * over AMQP 0-9.1 (RabbitMQ), for the MCP TypeScript SDK v1.
+ * @vibeforge-systems/amqp-mcp-transport v2: MCP 2026-07-28 over AMQP 0-9.1 (RabbitMQ 4.x),
+ * for the MCP TypeScript SDK 2.x.
  *
- * Hand the transport to the SDK; `connect()` calls `start()` for you.
- * The wire behaviour is docs/TRANSPORT_CONTRACT.md.
+ * PRE-RELEASE. This entry is being built link by link; docs/BINDING.md is the design it
+ * implements. It will export:
  *
- * @example Server
- * ```typescript
- * import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
- * import { AMQPServerTransport } from "@vibeforge-systems/amqp-mcp-transport";
+ * - `serveAmqp(factory, options)`: the serving entry, which bridges each AMQP request to the
+ *   SDK's `createMcpHandler` (engine B);
+ * - `AmqpClientTransport`: a v2 SDK `Transport` over the binding;
+ * - `connectAmqpClient(options)`: the convenience constructor for a client.
  *
- * const server = new McpServer({ name: "my-server", version: "1.0.0" });
- * await server.connect(new AMQPServerTransport({
- *   amqpUrl: "amqp://localhost:5672",
- *   exchangeName: "mcp.myapp",
- *   queuePrefix: "mcp.myapp",
- * }));
- * ```
+ * Until they land, this entry exports nothing. The other entries are `./binding` (pure wire
+ * rules), `./bus` (the cross-instance event bus) and `./testing` (an in-memory broker double).
  *
- * @example Client
- * ```typescript
- * import { Client } from "@modelcontextprotocol/sdk/client/index.js";
- * import { AMQPClientTransport } from "@vibeforge-systems/amqp-mcp-transport";
- *
- * const client = new Client({ name: "my-client", version: "1.0.0" });
- * await client.connect(new AMQPClientTransport({
- *   amqpUrl: "amqp://localhost:5672",
- *   exchangeName: "mcp.myapp",
- *   serverQueuePrefix: "mcp.myapp",
- * }));
- * ```
+ * Version 1.x, the 2025-era transports for SDK 1.x, is maintained on the `release/1.x` branch
+ * and published from it.
  */
 
-export * from "./transports/index.js";
+export {};

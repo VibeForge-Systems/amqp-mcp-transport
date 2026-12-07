@@ -22,5 +22,8 @@ export default {
   coverageReporters: ['text', 'lcov', 'html'],
   testMatch: [
     '**/__tests__/**/*.test.ts'
-  ]
+  ],
+  // Tests that need a live RabbitMQ 4.x are named *.int.test.ts and run with
+  // `npm run test:integration` (jest.integration.config.js), not here.
+  testPathIgnorePatterns: ['/node_modules/', '\\.int\\.test\\.ts$']
 };

@@ -76,7 +76,7 @@ await server.connect(transport); // the SDK calls transport.start(); do not call
 ```
 
 `server.connect()` rejects if the broker is unreachable. The low-level `Server` class from
-`@modelcontextprotocol/sdk/server/index.js` works the same way; `examples/server.ts` uses it.
+`@modelcontextprotocol/sdk/server/index.js` works the same way; `examples/legacy/server.ts` uses it.
 
 ## Client
 
@@ -256,8 +256,8 @@ still publishes the message.
 From a clone of the repository, with the broker above running:
 
 ```bash
-npm run example:server       # terminal 1
-npm run example:client       # terminal 2
+npm run example:legacy-server   # terminal 1
+npm run example:legacy-client   # terminal 2
 ```
 
 Both read `AMQP_URL` and `AMQP_EXCHANGE` (default `mcp.examples`). Without `AMQP_URL` they use

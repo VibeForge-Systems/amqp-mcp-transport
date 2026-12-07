@@ -7,7 +7,7 @@ import {
     GetPromptRequestSchema,
     ListPromptsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { AMQPServerTransport } from "../src/transports/index.js";
+import { AMQPServerTransport } from "../../src/legacy/transports/index.js";
 
 /**
  * Example MCP server using AMQP transport

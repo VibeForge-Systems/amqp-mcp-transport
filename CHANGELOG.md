@@ -11,6 +11,26 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+### 2.0.0 line: scaffolding (2.0.0-alpha.0, not published)
+
+`main` is now the 2.0.0 line, which implements MCP 2026-07-28 on the MCP TypeScript SDK 2.x. The
+1.x line continues on the `release/1.x` branch, cut from v1.4.1, and 1.x releases come from there.
+Nothing on `main` is published until the maintainer says so; a 2.0.0 prerelease would go to npm's
+`next` dist-tag.
+
+- **Peers.** `@modelcontextprotocol/server`, `client` and `core` `^2.4.0` replace
+  `@modelcontextprotocol/sdk`. `amqplib` moves from a dependency to an optional peer, so the package
+  has no runtime dependencies. `engines.node` stays `>=22`.
+- **Entry points.** `.`, `./binding`, `./bus` and `./testing`. `./binding` is binding-core,
+  unchanged. The other three are placeholders until their parts land.
+- **1.x source.** The 1.x transports move to `src/legacy/`, with their tests, as source for the
+  legacy-era path. They are not built into `dist/` or shipped from `main`. The 1.x examples move to
+  `examples/legacy/`.
+- **Merge bar.** It now runs an integration suite against RabbitMQ 4.x (`rabbitmq:4-management`,
+  health-checked with `rabbitmq-diagnostics -q ping`; `.vibeforge/rabbitmq.sh` starts it). New checks
+  pin the package shape and the tarball's contents. The SDK 1.17.1 peer-floor check is replaced by a
+  check on the newest SDK 2.x the peer range admits.
+
 ### Release tooling
 
 - A release tag now publishes to npm by itself, as amqp-mcp-edge's does, once the repository variable

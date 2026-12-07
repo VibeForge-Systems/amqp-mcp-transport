@@ -1,5 +1,5 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { AMQPClientTransport } from "../src/transports/index.js";
+import { AMQPClientTransport } from "../../src/legacy/transports/index.js";
 
 /**
  * Example MCP client using AMQP transport
