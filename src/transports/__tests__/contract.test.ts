@@ -209,6 +209,102 @@ describe('§2 per-request correlation', () => {
     });
 });
 
+// ─── §2 Cancellation (BINDING §11 rule 5, transport PR #46) ─────────────────
+//
+// Before 1.5.0 the server rewrote a request's id to an internal one and left the id inside a
+// cancellation alone, so the SDK never found the handler to abort. A cancellation now names its
+// request by header mcp-request-message-id, holding the request's correlationId.
+
+describe('§2 cancellation is matched by the request\'s correlationId', () => {
+    const cancel = (requestId: unknown) => ({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason: 'gave up' } });
+    const keyed = (correlationId: string, extra: Record<string, unknown> = {}) => ({ headers: { 'mcp-request-message-id': correlationId }, ...extra });
+
+    it('two clients both cancelling id 0: each cancellation reaches only its own request', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const received: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { received.push(message); };
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-B', replyTo: 'qB' });
+        const [internalA, internalB] = received.map((m) => (m as { id: string }).id);
+
+        channel.deliver(queueName, cancel(0), keyed('corr-B'));
+        channel.deliver(queueName, cancel(0), keyed('corr-A'));
+
+        expect(received.slice(2).map((m) => (m as unknown as { params: { requestId: unknown } }).params.requestId)).toEqual([internalB, internalA]);
+        expect((received[2] as unknown as { params: { reason: string } }).params.reason).toBe('gave up');
+        await transport.close();
+    });
+
+    it('a cancellation without the header, or naming no request in flight, is dropped, never passed on', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const received: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { received.push(message); };
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA' });
+        const internalA = (received[0] as { id: string }).id;
+
+        channel.deliver(queueName, cancel(0));
+        channel.deliver(queueName, cancel(internalA)); // a client that guessed the internal id
+        channel.deliver(queueName, cancel(0), keyed('corr-unknown'));
+        channel.deliver(queueName, cancel(0), keyed('corr-a')); // exact match only
+
+        expect(received).toHaveLength(1);
+        expect(channel.acked).toHaveLength(5);
+        expect(channel.nacked).toHaveLength(0);
+
+        // Once answered, the request is gone, and so is anything a late cancellation could match.
+        await transport.send({ jsonrpc: '2.0', id: internalA, result: {} } as JSONRPCMessage, { relatedRequestId: internalA });
+        channel.deliver(queueName, cancel(0), keyed('corr-A'));
+        expect(received).toHaveLength(1);
+        await transport.close();
+    });
+
+    it('when both carry user_id, a cancellation from another principal is dropped', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const received: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { received.push(message); };
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA', userId: 'alice' });
+
+        channel.deliver(queueName, cancel(0), keyed('corr-A', { userId: 'mallory' }));
+        expect(received).toHaveLength(1);
+        channel.deliver(queueName, cancel(0), keyed('corr-A', { userId: 'alice' }));
+        expect(received).toHaveLength(2);
+        await transport.close();
+    });
+
+    it('through the real SDK server: the cancelled handler\'s signal aborts, the other client\'s call completes', async () => {
+        const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+        const { transport, channel, queueName } = await startServer();
+        const server = new McpServer({ name: 'cancel-contract', version: '1.0.0' });
+        const signals = new Map<string, AbortSignal>();
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => { release = resolve; });
+        server.tool('slow', async (extra) => {
+            signals.set(`call-${signals.size}`, extra.signal);
+            await released;
+            return { content: [{ type: 'text', text: 'done' }] };
+        });
+        await server.connect(transport as any);
+
+        const call = { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'slow', arguments: {} } };
+        channel.deliver(queueName, call, { correlationId: 'corr-A', replyTo: 'qA' });
+        channel.deliver(queueName, call, { correlationId: 'corr-B', replyTo: 'qB' });
+        await wait(20);
+        expect(signals.size).toBe(2);
+
+        channel.deliver(queueName, cancel(0), keyed('corr-A'));
+        await wait(20);
+        expect(signals.get('call-0')!.aborted).toBe(true);
+        expect(signals.get('call-1')!.aborted).toBe(false);
+
+        release();
+        await wait(20);
+        // The SDK sends nothing for the aborted request; B is answered at its own reply queue.
+        expect(channel.sentToQueue.map((s) => s.queue)).toEqual(['qB']);
+        expect(bodyOf(channel.sentToQueue[0]!)).toMatchObject({ id: 0, result: { content: [{ text: 'done' }] } });
+        await server.close();
+    });
+});
+
 // ─── §3 No protocol session ─────────────────────────────────────────────────
 
 describe('§3 no protocol session', () => {
@@ -439,6 +535,49 @@ describe('client wire contract', () => {
         expect(channel.published[0]!.options).toMatchObject({ replyTo: expect.stringMatching(/^amq\.gen-/), correlationId: expect.any(String) });
         expect(channel.published[1]!.options).not.toHaveProperty('replyTo');
         await client.close();
+    });
+
+    it('a cancellation names the request it cancels by that request\'s correlationId', async () => {
+        const { client, channel } = await startClient();
+        await client.send({ jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'slow' } } as JSONRPCMessage);
+        await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 0 } } as JSONRPCMessage);
+        // A request this client is not tracking: no header, so the server drops it.
+        await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } } as JSONRPCMessage);
+        await client.send({ jsonrpc: '2.0', method: 'notifications/initialized' } as JSONRPCMessage);
+
+        const [request, cancelled, untracked, other] = channel.published;
+        expect(cancelled!.options.headers).toEqual({ 'mcp-request-message-id': request!.options.correlationId });
+        expect(untracked!.options).not.toHaveProperty('headers');
+        expect(other!.options).not.toHaveProperty('headers');
+        await client.close();
+    });
+
+    it('a cancellation sent after responseTimeout still names its request; one after the response does not', async () => {
+        jest.useFakeTimers();
+        try {
+            const channel = createMockChannel();
+            const client = new AMQPClientTransport({ ...clientOptions, responseTimeout: 1_000 });
+            client._connectFn = async () => createMockConnection(channel) as any;
+            client.onerror = () => undefined;
+            await client.start();
+            await client.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'slow' } } as JSONRPCMessage);
+            await client.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'fast' } } as JSONRPCMessage);
+            const [slow, fast] = channel.published;
+
+            // The SDK's timeout (60 s by default) outlasts the transport's.
+            await jest.advanceTimersByTimeAsync(5_000);
+            await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } } as JSONRPCMessage);
+            expect(channel.published[2]!.options.headers).toEqual({ 'mcp-request-message-id': slow!.options.correlationId });
+
+            // Request 4 is answered; a cancellation after that names nothing.
+            const replyQueue = channel.published[0]!.options.replyTo as string;
+            channel.deliver(replyQueue, { jsonrpc: '2.0', id: 4, result: {} }, { correlationId: fast!.options.correlationId });
+            await client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 4 } } as JSONRPCMessage);
+            expect(channel.published[3]!.options).not.toHaveProperty('headers');
+            await client.close();
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
     it('rejects JSON-RPC responses: servers never initiate requests', async () => {

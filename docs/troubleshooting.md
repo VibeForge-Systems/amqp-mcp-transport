@@ -48,8 +48,9 @@ reached a server, but no response came back:
 
 1. **The server went away mid-request,** or its transport was rebuilt. In-flight requests are
    never answered. Retry.
-2. **The tool is slower than the timeout.** Pass a larger `timeout` to the call. The server does
-   not act on the SDK's cancellation, so the tool still runs to completion.
+2. **The tool is slower than the timeout.** Pass a larger `timeout` to the call. From 1.5.0, on
+   both sides, the SDK's cancellation aborts the tool's `extra.signal`; a tool that ignores it
+   still runs to completion.
 3. **The response was dropped.** A response over the client's `maxMessageSize` is discarded. See
    below.
 

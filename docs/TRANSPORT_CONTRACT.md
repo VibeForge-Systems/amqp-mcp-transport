@@ -63,6 +63,19 @@ namespaces internal request ids. It is never negotiated, and it never appears on
   - Each routing entry is consumed by exactly one response.
   - Keying by the raw id leaks one client's results to another. That was the
     `amqp-routing-store-id-collision` defect, live in this package through 1.1.0.
+- **A cancellation names its request by that request's `correlationId`** (from 1.5.0).
+  - A client sending `notifications/cancelled` sets header `mcp-request-message-id` to the
+    `correlationId` of the request it cancels. The 1.x client does so for any request it has sent
+    and not yet had answered, even past `responseTimeout`.
+  - The server matches the header, as an exact string, against the requests it has in flight,
+    and hands the SDK the cancellation with `params.requestId` set to that request's internal id,
+    so the SDK aborts that handler's signal. When the cancellation and the request both carry
+    `user_id`, they must be equal.
+  - A cancellation without the header, or naming no request in flight, is acked and dropped.
+    MCP lets a receiver ignore a cancellation, and a raw `params.requestId` never identifies a
+    request across clients.
+  - This is the key [BINDING.md](./BINDING.md) §11 rule 5 defines for the legacy era, so a 2.0.0
+    server serving 1.x clients matches it the same way.
 
 ## 3. No protocol session
 

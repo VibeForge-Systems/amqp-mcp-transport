@@ -33,6 +33,7 @@ import type {
     TransportSendOptions,
 } from "./types.js";
 import {
+    CANCELLED_REQUEST_HEADER,
     ROUTING_PATTERNS,
     createDefaultLogger,
     detectMessageType,
@@ -58,6 +59,7 @@ interface RoutingInfo {
     replyTo: string;
     timestamp: number;     // for TTL-based cleanup
     originalId: RequestId; // the client's own JSON-RPC id, restored on the way out
+    userId?: string;       // the broker-validated user_id, when the request carried one
 }
 
 const DEFAULT_MESSAGE_TTL = 3_600_000;
@@ -384,14 +386,27 @@ export class AMQPServerTransport implements Transport {
                     // message to the server, so two clients that both use id=1 do not collide in the
                     // routing store. The response path rewrites the id back to the client's original.
                     const internalId = `amqp-${this.sessionId}-${++this.internalIdSeq}`;
+                    const userId = typeof message.properties.userId === 'string' ? message.properties.userId : undefined;
                     this.routingInfoStore.set(internalId, {
                         correlationId,
                         replyTo,
                         timestamp: Date.now(),
                         originalId: jsonRpcMessage.id as RequestId,
+                        ...(userId !== undefined ? { userId } : {}),
                     });
                     (jsonRpcMessage as { id: RequestId }).id = internalId;
                 }
+            } else if ((jsonRpcMessage as { method?: unknown }).method === 'notifications/cancelled') {
+                // The SDK finds the handler to abort by params.requestId, and the handler was keyed
+                // by the internal id above, so the client's own id never matches. Map the
+                // cancellation to the request it names, or drop it.
+                const internalId = this.cancelledRequestOf(message);
+                if (internalId === undefined) {
+                    channel.ack(message);
+                    return;
+                }
+                const params = ((jsonRpcMessage as { params?: Record<string, unknown> }).params ??= {});
+                params.requestId = internalId;
             }
 
             this.onmessage?.(jsonRpcMessage);
@@ -402,6 +417,36 @@ export class AMQPServerTransport implements Transport {
             this.onerror?.(resolved);
             try { channel.nack(message, false, false); } catch { /* best-effort */ }
         }
+    }
+
+    /**
+     * The internal id of the request a `notifications/cancelled` cancels, or undefined to drop it.
+     *
+     * TRANSPORT_CONTRACT §2, and BINDING §11 rule 5 for 2.0.0's legacy era: the cancellation names
+     * its request by header `mcp-request-message-id`, holding the request's `correlationId`,
+     * compared as an exact string with the requests in flight. When both messages carry `user_id`,
+     * they must be equal. A cancellation without the header, or matching nothing, is dropped: a
+     * raw `params.requestId` never identifies a request across clients (every client numbers
+     * from 0), and MCP lets a receiver ignore a cancellation. Passing it through unchanged would
+     * also let a client that learned this server's internal id scheme cancel another's request.
+     */
+    private cancelledRequestOf(message: ConsumeMessage): RequestId | undefined {
+        const header: unknown = message.properties.headers?.[CANCELLED_REQUEST_HEADER];
+        const key = typeof header === 'string' ? header : Buffer.isBuffer(header) ? header.toString('utf8') : undefined;
+        if (!key) {
+            return undefined;
+        }
+        const userId = typeof message.properties.userId === 'string' ? message.properties.userId : undefined;
+        for (const [internalId, routing] of this.routingInfoStore) {
+            if (routing.correlationId !== key) {
+                continue;
+            }
+            if (userId !== undefined && routing.userId !== undefined && userId !== routing.userId) {
+                return undefined;
+            }
+            return internalId;
+        }
+        return undefined;
     }
 
     // ── Private: outgoing message handling ───────────────────────────────────

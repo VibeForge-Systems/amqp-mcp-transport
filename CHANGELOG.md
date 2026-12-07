@@ -11,6 +11,28 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-07
+
+Cancellation now reaches the server. A 1.5.0 client and a 1.5.0 server are needed for it; with
+either side older, a cancellation is ignored, as before.
+
+### Fixed
+
+- **`notifications/cancelled` aborts the request it names.** The server transport rewrites every
+  request's id to an internal one before the SDK sees it, and left the id inside a cancellation
+  alone, so the SDK never found the handler to abort and the tool ran to completion.
+  - The client now sets header `mcp-request-message-id` on a `notifications/cancelled` to the
+    cancelled request's `correlationId`. It does so for any request it has sent and not yet had
+    answered, even after `responseTimeout`, because the SDK's own timeout is longer.
+  - The server matches the header, as an exact string, against the requests it has in flight, and
+    hands the SDK the cancellation under that request's internal id. When both messages carry
+    `user_id`, they must be equal.
+  - A cancellation without the header, or naming no request in flight, is acked and dropped
+    instead of passed on: a client's own id never identifies a request across clients, and a
+    client that guessed an internal id could otherwise cancel another client's request.
+  - The key is the one docs/BINDING.md §11 rule 5 defines for 2.0.0's legacy era (transport PR
+    #46), so 1.5.0 clients' cancellations will also be matched by a 2.0.0 server.
+
 ## [1.4.2] - 2026-12-07
 
 A fix to `AmqpServerRuntime`'s recovery. The client and server transports, the runtime's API and

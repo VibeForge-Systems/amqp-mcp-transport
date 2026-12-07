@@ -33,6 +33,7 @@ import type {
 import type { AMQPConnection } from "./amqp-server-transport.js";
 import {
     ROUTING_PATTERNS,
+    CANCELLED_REQUEST_HEADER,
     createDefaultLogger,
     detectMessageType,
     generateCorrelationId,
@@ -49,6 +50,8 @@ import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key
  * server could not be reached".  The error's `data.reason` is `'no-route'`.
  */
 const NO_ROUTE_ERROR_CODE = -32000;
+// How many sent-but-unanswered requests the client remembers, to key their cancellations.
+const MAX_UNANSWERED_REQUESTS = 10_000;
 
 // Request tracking
 interface PendingRequest {
@@ -88,6 +91,11 @@ export class AMQPClientTransport implements Transport {
 
     // Correlation tracking
     private pendingRequests = new Map<string, PendingRequest>();
+    // JSON-RPC id -> correlationId of each request sent and not yet answered. Kept past
+    // responseTimeout, because the SDK's own timeout (60 s by default) is longer than the
+    // transport's (30 s), and the cancellation it then sends must still name its request.
+    // Bounded: the oldest entry goes first.
+    private unansweredRequests = new Map<RequestId, string>();
 
     private _protocolVersion?: string;
 
@@ -203,6 +211,7 @@ export class AMQPClientTransport implements Transport {
             clearTimeout(pending.timeout);
         }
         this.pendingRequests.clear();
+        this.unansweredRequests.clear();
 
         try {
             await this.teardownConnection();
@@ -321,6 +330,11 @@ export class AMQPClientTransport implements Transport {
         const routingKey = this.routingKeyFor(message, 'request');
 
         this.setupRequestTimeout(correlationId, message.id, message.method);
+        this.unansweredRequests.delete(message.id);
+        this.unansweredRequests.set(message.id, correlationId);
+        if (this.unansweredRequests.size > MAX_UNANSWERED_REQUESTS) {
+            this.unansweredRequests.delete(this.unansweredRequests.keys().next().value!);
+        }
 
         this.channel.publish(exchangeName, routingKey, messageBuffer, {
             correlationId,
@@ -336,12 +350,30 @@ export class AMQPClientTransport implements Transport {
         if (!this.channel) throw new Error('AMQP channel not established');
 
         const routingKey = this.routingKeyFor(message, 'client-notification');
+        const cancelled = this.cancelledCorrelationId(message);
 
         this.channel.publish(exchangeName, routingKey, messageBuffer, {
             contentType: 'application/json',
             persistent: false,
             timestamp: Date.now(),
+            ...(cancelled !== undefined ? { headers: { [CANCELLED_REQUEST_HEADER]: cancelled } } : {}),
         });
+    }
+
+    /**
+     * For a `notifications/cancelled`, the correlationId of the request it cancels, which the
+     * server matches it by (TRANSPORT_CONTRACT §2). Undefined for a request already answered, or
+     * never sent by this client: the server then drops the cancellation, as MCP allows.
+     */
+    private cancelledCorrelationId(message: JSONRPCMessage): string | undefined {
+        if ((message as { method?: unknown }).method !== 'notifications/cancelled') {
+            return undefined;
+        }
+        const requestId = (message as { params?: { requestId?: unknown } }).params?.requestId;
+        if (typeof requestId !== 'string' && typeof requestId !== 'number') {
+            return undefined;
+        }
+        return this.unansweredRequests.get(requestId);
     }
 
     // ── Private: message receiving ──────────────────────────────────────────
@@ -362,6 +394,10 @@ export class AMQPClientTransport implements Transport {
                 if (pending) {
                     clearTimeout(pending.timeout);
                     this.pendingRequests.delete(correlationId);
+                }
+                const id = (response as { id?: RequestId }).id;
+                if (id !== undefined && this.unansweredRequests.get(id) === correlationId) {
+                    this.unansweredRequests.delete(id);
                 }
             }
 
@@ -426,6 +462,7 @@ export class AMQPClientTransport implements Transport {
         }
         clearTimeout(pending.timeout);
         this.pendingRequests.delete(correlationId);
+        this.unansweredRequests.delete(pending.id);
 
         const fields = message.fields ?? {};
         const exchange = typeof fields.exchange === 'string' ? fields.exchange : undefined;
