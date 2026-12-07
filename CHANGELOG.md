@@ -31,6 +31,27 @@ Nothing on `main` is published until the maintainer says so; a 2.0.0 prerelease 
   pin the package shape and the tarball's contents. The SDK 1.17.1 peer-floor check is replaced by a
   check on the newest SDK 2.x the peer range admits.
 
+### 2.0.0 line: the AMQP 0-9.1 profile (internal)
+
+The I/O layer under the coming `serveAmqp`, `AmqpClientTransport` and `AmqpServerEventBus`, in
+`src/profile/amqp091/`. It is not exported yet. It follows BINDING §4.1 and §7.2 to §7.3.
+
+- **Topology.** A server instance declares every §4.1 object with exactly binding-core's arguments,
+  on every connect. A declaration refused with `PRECONDITION_FAILED` fails start-up with
+  `TopologyMismatchError`, or stops recovery for good, and never retries (S1).
+- **Consumers.** The request queue is consumed with manual acks and a prefetch equal to the
+  instance's concurrency. The control and event queues are consumed in no-ack mode.
+- **Publishing.** Every publish is `mandatory` on one confirm channel per instance, in call order. A
+  `basic.return` is a typed `returned` event that carries the request's `message_id` as
+  `correlationId`.
+- **Backpressure.** When amqplib's `publish` returns false, nothing more is written until `drain`. A
+  message that waits longer than `drainTimeoutMs` is not written, and rejects with
+  `DrainTimeoutError`.
+- **Recovery.** After a lost connection or channel, the instance reconnects with backoff and jitter,
+  re-declares the topology, including the exclusive queues, and re-creates its consumers. The broker
+  redelivers unacked requests, and acks from the lost generation become no-ops. `close()` gives up
+  waiting for an unresponsive broker after a bounded time.
+
 ### Release tooling
 
 - A release tag now publishes to npm by itself, as amqp-mcp-edge's does, once the repository variable
