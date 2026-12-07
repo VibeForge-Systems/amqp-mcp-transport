@@ -113,6 +113,14 @@ export function parseMessage(content: Buffer | string): ParseResult {
 // ─── Routing keys ───────────────────────────────────────────────────────────
 
 /** Binding patterns for each routing namespace. */
+/**
+ * The header that says which request a `notifications/cancelled` cancels. On the 1.x wire it
+ * holds the cancelled request's `correlationId`, which every 1.x request carries and which is
+ * unguessable by another client. The name and the rule are BINDING §11 rule 5's (2.0.0's legacy
+ * era), so a 2.0.0 server serving 1.x clients matches it the same way.
+ */
+export const CANCELLED_REQUEST_HEADER = 'mcp-request-message-id';
+
 export const ROUTING_PATTERNS = {
     request: 'mcp.request.#',
     clientNotification: 'mcp.client-notification.#',

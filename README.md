@@ -4,7 +4,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/version-1.4.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](CHANGELOG.md)
 [![MCP SDK](https://img.shields.io/badge/%40modelcontextprotocol%2Fsdk-%3E%3D1.17.1_%3C2-6f42c1.svg)](package.json)
 
 `@vibeforge-systems/amqp-mcp-transport` lets an MCP client and an MCP server talk through RabbitMQ
@@ -68,7 +68,7 @@ Each [GitHub release](https://github.com/VibeForge-Systems/amqp-mcp-transport/re
 packed tarball and its sha256, for installs that pin an artifact instead of the registry:
 
 ```bash
-npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.2/vibeforge-systems-amqp-mcp-transport-1.4.2.tgz @modelcontextprotocol/sdk
+npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.5.0/vibeforge-systems-amqp-mcp-transport-1.5.0.tgz @modelcontextprotocol/sdk
 ```
 
 - **1.3.0 is the first release under the scoped name.** To track unreleased work, install `main` from GitHub:
@@ -225,9 +225,6 @@ All traffic goes through one durable topic exchange, `${exchangeName}.mcp.routin
   return `undefined`, and `enforceStrictCapabilities` fails every call that needs a capability.
 - **Server notifications are broadcast.** Every connected client receives every server
   notification, progress and log messages included.
-- **Cancellation does not reach the server.** When a call times out or is aborted, the SDK client
-  sends `notifications/cancelled`. The server transport rewrites request ids but not the id inside
-  a cancellation, so the server never matches it, and the tool runs to completion.
 - **No delivery guarantee.** The endpoint queue is not durable. A request published while no
   server is bound fails at once: the broker returns it, and the client fails the call with
   JSON-RPC error `-32000` (`data.reason: "no-route"`). A request in flight when the server goes

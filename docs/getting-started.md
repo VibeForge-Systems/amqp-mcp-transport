@@ -27,7 +27,7 @@ The package is on npm with a provenance attestation. To pin an artifact instead 
 install the tarball attached to a GitHub release:
 
 ```bash
-npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.4.2/vibeforge-systems-amqp-mcp-transport-1.4.2.tgz @modelcontextprotocol/sdk
+npm install https://github.com/VibeForge-Systems/amqp-mcp-transport/releases/download/v1.5.0/vibeforge-systems-amqp-mcp-transport-1.5.0.tgz @modelcontextprotocol/sdk
 ```
 
 To track unreleased work, install `main` from GitHub instead:
@@ -179,8 +179,11 @@ The transport's `responseTimeout` (default 30 seconds) is separate. When it expi
 stops tracking the request and reports it through `onerror`, but the call itself still waits for
 the SDK timeout. A response that arrives after `responseTimeout` is still delivered.
 
-When the SDK gives up on a call, it sends `notifications/cancelled`. The 1.x server does not act on
-it, so the tool runs to completion, and the client reports the late response through `onerror`.
+When the SDK gives up on a call, or you abort it, the SDK sends `notifications/cancelled`. From
+1.5.0 the client names the request by its `correlationId` (header `mcp-request-message-id`), and the
+server aborts that request's handler signal and sends no response for it. A tool stops early only
+if it watches `extra.signal`. Both sides need 1.5.0: an older server ignores the cancellation, and an
+older client sends none it can match.
 
 ## TLS, virtual hosts and heartbeats
 
