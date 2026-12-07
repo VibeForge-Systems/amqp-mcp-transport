@@ -13,7 +13,8 @@
   a contract. Until v2.0.0 ships, it describes the target, not the code. Version 1.x stays governed by
   [TRANSPORT_CONTRACT.md](./TRANSPORT_CONTRACT.md), and nothing here changes 1.x behaviour.
 - **Date:** 2026-10-25. Revised 2026-10-28 with five corrections found while building binding-core
-  (§5.2, §6.4 item 3, §7.1, §7.4, §9.2).
+  (§5.2, §6.4 item 3, §7.1, §7.4, §9.2). Revised 2026-12-07 with the legacy-era cancellation key
+  (§11 rule 5).
 - **Protocol:** MCP 2026-07-28 ("modern era"). §11 also covers serving 2025-11-25 clients ("legacy
   era") alongside it.
 - **Profiles:**
@@ -642,7 +643,7 @@ The era of a message is the exchange it arrived through. No heuristic is applied
 | Serving | Per-request serving engine | Each request served independently; `initialize` gates nothing (TRANSPORT_CONTRACT §3) |
 | Progress and log messages | Reply address only | Reply address only. **This changes 1.x**, which broadcasts them (rule 4). |
 | `*/list_changed` | Listen stream (§6.3) | Translated from change events onto broadcast `mcp.server-notification.*` |
-| Cancellation | §6.4 (exact) | Best-effort: legacy notifications compete like requests |
+| Cancellation | §6.4 (exact) | Keyed by the cancelled request's `correlation_id` (rule 5). Best-effort in a pool: legacy notifications compete like requests |
 | Mirrors checked | Yes (§8) | No; 1.x clients send none |
 
 Rules:
@@ -664,6 +665,26 @@ Rules:
      The SDK's own request timeout stays in force.
    - Pin P12 asserts this against the 1.2.0 client. A third-party 1.x client that ignores
      notifications on its reply queue loses progress, but loses nothing else.
+5. **Legacy cancellation key.** A legacy-era request's identity is the `correlation_id` its client
+   set (the table above). It carries no `message_id` this binding relies on.
+   - A client cancelling a legacy-era request **SHOULD** set header `mcp-request-message-id` on its
+     `notifications/cancelled` to the cancelled request's `correlation_id`. 1.x clients do so from
+     1.5.0; earlier ones send no header.
+   - A server serving the legacy era matches that header against the `correlation_id` of its
+     legacy exchange records, compared as exact strings (§8 item 2). When both the cancellation and
+     the request carry `user_id`, their principals **MUST** be equal (§6.4 item 3).
+   - Without the header, the server **MAY** fall back to `params.requestId`, but only within one
+     principal: both messages carry `user_id`, the two are equal, and exactly one legacy exchange
+     of that principal has that `id`. In every other case it **MUST NOT** cancel anything. A body
+     `id` alone never identifies a request across clients, and cancelling the wrong exchange is
+     worse than missing a best-effort cancellation.
+   - The header holds a `correlation_id` only on the legacy exchange. On `{ns}.mcp` it always holds
+     a `message_id` (§6.4).
+   - A 1.x `correlation_id` is a random UUID followed by a time and a random suffix, so it is
+     unguessable by another client. That is what makes the header match safe for 1.x clients,
+     which send no `user_id`.
+   - In a single instance, the header makes legacy cancellation exact. In a pool, the cancellation
+     competes with requests and can reach an instance that does not hold the exchange (rule 3).
 
 ## 12. Mapping to OASIS AMQP 1.0 (CSD01)
 
@@ -747,7 +768,7 @@ Each clause is carried by the pins in plan §8:
 |---|---|---|
 | O-1 | Error code for a mirror mismatch: `-32020`, provisional (§8) | MCP maintainers generalise `HeaderMismatch` beyond HTTP or allocate a code (OASIS comment 4) |
 | O-2 | Does RabbitMQ 4.x return a `mandatory` publish to a stale direct reply-to address? (§7.3) | **Resolved 2026-10-28: no.** RabbitMQ 4.4.0 confirms the publish and silently drops it, so the listen-stream SHOULD in §7.3 item 3 stays. |
-| O-3 | The name `mcp-request-message-id` | OASIS responds to comment 1. If the TC adopts another name, this binding adopts it and accepts both for one minor version. |
+| O-3 | The name `mcp-request-message-id` | OASIS responds to comment 1. If the TC adopts another name, this binding adopts it and accepts both for one minor version, in both eras (§11 rule 5 reuses the header). |
 | O-4 | Listen-teardown order and terminal message (§6.3, item 4) | OASIS responds to comment 2 |
 | O-5 | Which 1.0 outcome RabbitMQ 4.x gives an unroutable reply (§12) | Verified when the 1.0 profile is built (plan Phase 5) |
 | O-6 | `minUsefulMs` default (250 ms) and the 5 s grace in §6.3 item 5 | Partly measured in the Phase 2 spike. Engine B's per-exchange overhead is about 6 ms at p99, so 250 ms is about leaving the tool time to work, not about overhead. The defaults stand. The grace is re-measured over a real broker in the conformance suite. |
