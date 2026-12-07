@@ -15,6 +15,8 @@
 #   VF_RABBITMQ_CONTAINER  container name             [amqp-mcp-transport-rabbit]
 #   VF_RABBITMQ_IMAGE      image `up` starts, and `ping` requires  [rabbitmq:4-management]
 #   AMQP_TEST_PORT         host port for AMQP          [5672]
+#   AMQP_TEST_MGMT_PORT    host port for the management HTTP API, which some
+#                          integration tests read       [15672]
 #   AMQP_TEST_USER         broker user `up` creates    [mcp]
 #   AMQP_TEST_PASS         its password                [discovery]
 # These defaults describe a throwaway local broker. Never point them at a deployment.
@@ -45,7 +47,7 @@ case "${1:-}" in
   up)
     if ! running; then
       docker rm "$container" >/dev/null 2>&1 || true
-      docker run -d --name "$container" -p "$port:5672" \
+      docker run -d --name "$container" -p "$port:5672" -p "${AMQP_TEST_MGMT_PORT:-15672}:15672" \
         -e RABBITMQ_DEFAULT_USER="${AMQP_TEST_USER:-mcp}" \
         -e RABBITMQ_DEFAULT_PASS="${AMQP_TEST_PASS:-discovery}" \
         "$image" >/dev/null

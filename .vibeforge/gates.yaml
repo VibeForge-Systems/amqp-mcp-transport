@@ -348,8 +348,12 @@ checks:
     why: |
       Unit tests inject fakes, and a fake broker agrees with whatever the code
       assumes. These run against the real one. They connect with AMQP_TEST_URL,
-      or AMQP_TEST_HOST/PORT/USER/PASS (src/__tests__/support/broker.ts), so
-      point those at the container the broker check pinged.
+      or AMQP_TEST_HOST/PORT/USER/PASS, and some read the management API on
+      AMQP_TEST_MGMT_URL or AMQP_TEST_MGMT_PORT (src/__tests__/support/broker.ts),
+      so point those at the container the broker check pinged. Some tests break
+      the network on purpose through an in-process TCP proxy
+      (src/__tests__/support/tcp-proxy.ts), so recovery is tested against real
+      connection loss.
     run: |
       npm run test:integration
 

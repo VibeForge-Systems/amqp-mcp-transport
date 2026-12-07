@@ -14,9 +14,10 @@ npm install          # also builds dist/, via the prepare script
 
 Node 22 or later. The unit suite needs no broker: it injects fakes. The integration suite
 (`npm run test:integration`, the `*.int.test.ts` files) and the merge bar need RabbitMQ 4.x:
-`.vibeforge/rabbitmq.sh up` starts a local `rabbitmq:4-management` container on port 5672. Set
-`AMQP_TEST_PORT` (or `AMQP_TEST_URL`) and `VF_RABBITMQ_CONTAINER` to use another port or container;
-the script's header lists every variable.
+`.vibeforge/rabbitmq.sh up` starts a local `rabbitmq:4-management` container on port 5672, with the
+management API on 15672. Set `AMQP_TEST_PORT` and `AMQP_TEST_MGMT_PORT` (or `AMQP_TEST_URL` and
+`AMQP_TEST_MGMT_URL`) and `VF_RABBITMQ_CONTAINER` to use other ports or another container; the
+script's header lists every variable.
 
 `main` is the 2.0.0 line. The 1.x line is maintained on `release/1.x`; branch from there for a 1.x
 fix.
