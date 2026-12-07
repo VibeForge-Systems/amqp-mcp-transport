@@ -22,13 +22,21 @@
 # NOT COVERED BY THIS GATE — keep this current:
 #   - The Node matrix. The old CI ran the tests on Node 22.x and 24.x; this runs
 #     whatever node is on PATH. package.json declares engines.node >=22.
-#   - A live broker. The tests inject a fake AMQP connection, as they did in CI;
-#     the examples are built, not run against RabbitMQ.
-#   - A clean checkout for most checks. sdk-floor runs in a throwaway worktree of
+#   - Brokers other than the one container. `broker` and `integration` run
+#     against one local RabbitMQ 4.x (.vibeforge/rabbitmq.sh); no 3.x, no
+#     cluster, no AMQP 1.0. The unit suite injects fakes and needs no broker.
+#     The legacy examples are built, not run.
+#   - A clean checkout for most checks. sdk-range runs in a throwaway worktree of
 #     HEAD; everything else runs in your working tree. Use --pristine for a run
 #     against exactly what is committed.
 #   - The release itself: the tag, the GitHub Release and the npm publish run in
-#     release.yml and publish-npm.yml, not here.
+#     release.yml and publish-npm.yml, not here. This is main, the 2.0.0 line;
+#     the 1.x line's own bar is on release/1.x.
+#
+# THE BROKER. Start it once with `.vibeforge/rabbitmq.sh up`. To use another
+# container or port, export VF_RABBITMQ_CONTAINER and AMQP_TEST_PORT (or
+# AMQP_TEST_URL) before pushing; the broker check and the integration tests
+# read the same variables.
 # =============================================================================
 
 meta:
@@ -177,6 +185,48 @@ checks:
     run: |
       npm run typecheck
 
+  - id: package-shape
+    desc: package.json is the v2 line - SDK 2.x peers, exact dev pins, four entry points
+    stage: commit
+    why: |
+      The v2 package's contract with its users is mostly package.json, and none
+      of it is exercised by a test. This pins what the v2 line promises: a
+      2.x version (main never carries a 1.x number again; 1.x releases from
+      release/1.x); @modelcontextprotocol/{server,client,core} as peers at
+      ^2.4.0, with dev dependencies pinned exactly at that floor, so the
+      lockfile tests the floor; amqplib as an OPTIONAL peer and no runtime
+      dependency at all; engines.node >=22; and exactly the four entry points
+      '.', './binding', './bus' and './testing', each with types, import and
+      default.
+    run: |
+      node - <<'EOF'
+      const p = require("./package.json");
+      const bad = [];
+      const floor = "2.4.0";
+      if (!/^2\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(p.version)) bad.push(`version ${p.version} is not on the 2.x line`);
+      for (const n of ["server", "client", "core"]) {
+        const name = `@modelcontextprotocol/${n}`;
+        if ((p.peerDependencies || {})[name] !== `^${floor}`) bad.push(`peer ${name} must be ^${floor}`);
+        if ((p.devDependencies || {})[name] !== floor) bad.push(`dev ${name} must be pinned exactly at ${floor}`);
+      }
+      if (!(p.peerDependencies || {}).amqplib) bad.push("amqplib must be a peer");
+      if (!((p.peerDependenciesMeta || {}).amqplib || {}).optional) bad.push("amqplib must be an optional peer");
+      if (Object.keys(p.dependencies || {}).length) bad.push(`no runtime dependencies allowed: ${Object.keys(p.dependencies).join(", ")}`);
+      if ((p.engines || {}).node !== ">=22") bad.push(`engines.node must be >=22, not ${(p.engines || {}).node}`);
+      const want = [".", "./binding", "./bus", "./testing"];
+      const have = Object.keys(p.exports || {});
+      if (JSON.stringify(have) !== JSON.stringify(want)) bad.push(`exports must be exactly ${want.join(" ")}; have ${have.join(" ")}`);
+      for (const k of want) {
+        const e = (p.exports || {})[k] || {};
+        const d = k === "." ? "" : k.slice(2) + "/";
+        for (const [cond, file] of [["types", `./dist/${d}index.d.ts`], ["import", `./dist/${d}index.js`], ["default", `./dist/${d}index.js`]]) {
+          if (e[cond] !== file) bad.push(`exports["${k}"].${cond} must be ${file}`);
+        }
+      }
+      if (bad.length) { bad.forEach((b) => console.log("  " + b)); process.exit(1); }
+      console.log(`package.json is ${p.name}@${p.version}: SDK ^${floor} peers, exact dev pins, four entry points`);
+      EOF
+
   - id: secret-scan-staged
     desc: no credential values in what this commit adds
     stage: commit
@@ -208,20 +258,64 @@ checks:
   # --- stage: push — the full bar -------------------------------------------
 
   - id: build
-    desc: the package builds, with its entry points and the transports
+    desc: the package builds, with all four entry points and no legacy code
     stage: push
     probe: test -x node_modules/.bin/tsc
     install: npm ci
     mirrors: .github/workflows/ci.yml (test job, "npm run build" and "Check build artifacts")
     run: |
       npm run build
-      test -f dist/index.js
-      test -f dist/index.d.ts
-      test -d dist/transports
-      echo "dist/ has index.js, index.d.ts and transports/"
+      for e in "" binding/ bus/ testing/; do
+        test -f "dist/${e}index.js" || { echo "dist/${e}index.js is missing"; exit 1; }
+        test -f "dist/${e}index.d.ts" || { echo "dist/${e}index.d.ts is missing"; exit 1; }
+      done
+      if [ -e dist/legacy ]; then echo "dist/legacy exists: the 1.x source must not ship from main"; exit 1; fi
+      echo "dist/ has index.js and index.d.ts for '.', binding, bus and testing, and no legacy/"
+
+  - id: pack-contents
+    desc: the npm tarball holds every entry point and nothing else, and each entry imports
+    stage: push
+    probe: test -x node_modules/.bin/tsc
+    install: npm ci
+    why: |
+      npm publishes what `files` and .npmignore let through, not what the
+      build produced, and an exports target missing from the tarball breaks
+      only for the user who installs it. This lists the tarball npm would
+      publish (npm pack --dry-run, no scripts) and requires every exports
+      target in it, and no source, tests, legacy code or examples. Then it
+      imports each entry point through the package's own name, so Node's
+      resolution of the exports map is checked, not just the file list.
+    run: |
+      npm run build >/dev/null
+      list="$(mktemp)"
+      trap 'rm -f "$list"' EXIT
+      npm pack --dry-run --json --ignore-scripts > "$list"
+      PACK_LIST="$list" node - <<'EOF'
+      const fs = require("fs");
+      const p = require("./package.json");
+      const files = JSON.parse(fs.readFileSync(process.env.PACK_LIST, "utf8"))[0].files.map((f) => f.path);
+      const bad = [];
+      for (const [k, e] of Object.entries(p.exports)) {
+        for (const t of new Set(Object.values(e))) {
+          if (!files.includes(t.replace(/^\.\//, ""))) bad.push(`exports["${k}"] -> ${t} is not in the tarball`);
+        }
+      }
+      for (const f of files) {
+        if (!/^(dist\/|README\.md$|LICENSE$|NOTICE$|package\.json$)/.test(f)) bad.push(`unexpected file in the tarball: ${f}`);
+        if (/(^|\/)(__tests__|legacy)\//.test(f) || /^(src|examples|dist-examples)\//.test(f)) bad.push(`must not ship: ${f}`);
+      }
+      if (bad.length) { bad.forEach((b) => console.log("  " + b)); process.exit(1); }
+      console.log(`tarball: ${files.length} files, every exports target present, no source, tests or legacy`);
+      EOF
+      node --input-type=module -e '
+        const name = JSON.parse((await import("node:fs")).readFileSync("package.json", "utf8")).name;
+        for (const e of ["", "/binding", "/bus", "/testing"]) {
+          await import(name + e);
+          console.log("import " + name + e + ": ok");
+        }'
 
   - id: test
-    desc: the test suite (a fake AMQP connection, no broker)
+    desc: the unit suite (fakes, no broker)
     stage: push
     probe: test -x node_modules/.bin/jest
     install: npm ci
@@ -229,27 +323,61 @@ checks:
     run: |
       npm test
 
-  - id: sdk-floor
-    desc: typecheck and tests at the SDK peer floor, @modelcontextprotocol/sdk 1.17.1 with zod 3
+  - id: broker
+    desc: the integration broker is RabbitMQ 4.x and answers rabbitmq-diagnostics -q ping
     stage: push
-    skip_env: VF_SKIP_SDK_FLOOR
-    timeout: 900
-    mirrors: .github/workflows/ci.yml (peer-floor job)
+    probe: test "$(docker inspect -f '{{.State.Running}}' "${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}" 2>/dev/null)" = true
+    install: ".vibeforge/rabbitmq.sh up (or export VF_RABBITMQ_CONTAINER to name a running RabbitMQ 4.x container)"
     why: |
-      The SDK peer range is >=1.17.1 <2, and the lockfile tests only the newest
-      SDK. This runs the type check and the tests at the floor: SDK 1.17.1, with
-      the zod 3 that release requires. It installs into a throwaway git worktree
-      of HEAD, so your node_modules is never touched, and that means it tests
-      what is COMMITTED, which is what a push publishes. NEEDS NETWORK for npm
-      ci and the floor install. VF_SKIP_SDK_FLOOR=1 skips it deliberately.
+      The 0-9.1 profile's behaviour (quorum arguments, PRECONDITION_FAILED,
+      basic.return, confirms, direct reply-to) is RabbitMQ's, so it is tested
+      against RabbitMQ, and against the major the binding targets. The health
+      check is rabbitmq-diagnostics -q ping; the old CI used node_health_check,
+      which RabbitMQ deprecated. A missing broker is a SKIP, and a SKIP fails
+      the bar: no broker means the integration suite did not run, and that is
+      a coverage gap, never a pass.
+    run: |
+      "$VF_ROOT/.vibeforge/rabbitmq.sh" ping
+
+  - id: integration
+    desc: the integration suite (*.int.test.ts) against the RabbitMQ 4.x broker
+    stage: push
+    probe: test "$(docker inspect -f '{{.State.Running}}' "${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}" 2>/dev/null)" = true
+    install: ".vibeforge/rabbitmq.sh up (or export VF_RABBITMQ_CONTAINER to name a running RabbitMQ 4.x container)"
+    timeout: 900
+    why: |
+      Unit tests inject fakes, and a fake broker agrees with whatever the code
+      assumes. These run against the real one. They connect with AMQP_TEST_URL,
+      or AMQP_TEST_HOST/PORT/USER/PASS (src/__tests__/support/broker.ts), so
+      point those at the container the broker check pinged.
+    run: |
+      npm run test:integration
+
+  - id: sdk-range
+    desc: typecheck and unit tests on the newest @modelcontextprotocol 2.x the peer range admits
+    stage: push
+    skip_env: VF_SKIP_SDK_RANGE
+    timeout: 900
+    why: |
+      The dev dependencies pin the SDK at the floor of the peer range (2.4.0),
+      so the lockfile already tests the floor; package-shape keeps it that way.
+      What nothing else tests is the top of the range: a user who installs
+      today gets the newest 2.x that ^2.4.0 admits. This installs exactly that
+      into a throwaway git worktree of HEAD, so your node_modules is never
+      touched and what is COMMITTED is what gets tested, then runs the type
+      check and the unit suite. A new SDK minor that breaks this package
+      fails here before a user finds it. (Unreleased 2.5.0 adds a required
+      peer, @opentelemetry/api.) NEEDS NETWORK. VF_SKIP_SDK_RANGE=1 skips it
+      deliberately.
     run: |
       w="$(mktemp -d)"
       trap 'git -C "$VF_ROOT" worktree remove --force "$w/wt" >/dev/null 2>&1 || true; rm -rf "$w"' EXIT
       git -C "$VF_ROOT" worktree add --detach "$w/wt" HEAD >/dev/null 2>&1
       cd "$w/wt"
-      npm ci --no-audit --no-fund >/dev/null
-      npm install --no-save --no-audit --no-fund @modelcontextprotocol/sdk@1.17.1 zod@3.25.76 >/dev/null
-      npm ls @modelcontextprotocol/sdk zod || true
+      npm ci --no-audit --no-fund --ignore-scripts >/dev/null
+      npm install --no-save --no-audit --no-fund --ignore-scripts \
+        "@modelcontextprotocol/server@^2.4.0" "@modelcontextprotocol/client@^2.4.0" "@modelcontextprotocol/core@^2.4.0" >/dev/null
+      npm ls @modelcontextprotocol/server @modelcontextprotocol/client @modelcontextprotocol/core || true
       npm run typecheck
       npm test
 
@@ -261,9 +389,9 @@ checks:
     mirrors: .github/workflows/ci.yml (build-examples job)
     run: |
       npm run build:examples
-      test -f dist-examples/examples/client.js
-      test -f dist-examples/examples/server.js
-      echo "dist-examples has client.js and server.js"
+      test -f dist-examples/examples/legacy/client.js
+      test -f dist-examples/examples/legacy/server.js
+      echo "dist-examples has the legacy (1.x) client.js and server.js"
 
   - id: vuln-scan
     desc: no known-vulnerable npm dependencies at high or above

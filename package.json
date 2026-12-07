@@ -1,7 +1,7 @@
 {
   "name": "@vibeforge-systems/amqp-mcp-transport",
-  "version": "1.4.1",
-  "description": "MCP client and server transports over AMQP 0-9.1 (RabbitMQ), and binding-core for a proposed MCP-over-AMQP binding targeting MCP 2026-07-28",
+  "version": "2.0.0-alpha.0",
+  "description": "MCP 2026-07-28 over AMQP 0-9.1 (RabbitMQ 4.x) for the MCP TypeScript SDK 2.x: a serving entry, a client transport, a cross-instance event bus and binding-core. Pre-release; 1.x lives on release/1.x.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -15,18 +15,29 @@
       "types": "./dist/binding/index.d.ts",
       "import": "./dist/binding/index.js",
       "default": "./dist/binding/index.js"
+    },
+    "./bus": {
+      "types": "./dist/bus/index.d.ts",
+      "import": "./dist/bus/index.js",
+      "default": "./dist/bus/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js",
+      "default": "./dist/testing/index.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "build:examples": "tsc -p tsconfig.examples.json",
     "prepare": "npm run build && node -e \"const fs=require('fs');if(!fs.existsSync('.git')){process.exit(0)}require('child_process').execFileSync('git',['config','core.hooksPath','.vibeforge/hooks'],{stdio:'inherit'})\"",
     "dev": "tsc -p tsconfig.build.json --watch",
     "clean": "rm -rf dist dist-examples",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "jest",
-    "example:server": "npm run build:examples && node dist-examples/examples/server.js",
-    "example:client": "npm run build:examples && node dist-examples/examples/client.js",
+    "test:integration": "jest -c jest.integration.config.js",
+    "example:legacy-server": "npm run build:examples && node dist-examples/examples/legacy/server.js",
+    "example:legacy-client": "npm run build:examples && node dist-examples/examples/legacy/client.js",
     "lint": "eslint \"src/**/*.ts\"",
     "lint:fix": "eslint \"src/**/*.ts\" --fix",
     "gate": ".vibeforge/gate.sh"
@@ -50,14 +61,15 @@
   "bugs": {
     "url": "https://github.com/VibeForge-Systems/amqp-mcp-transport/issues"
   },
-  "dependencies": {
-    "amqplib": "^2.4.3"
-  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@types/jest": "^30.0.0",
     "@types/node": "^22",
+    "amqplib": "^2.4.3",
     "eslint": "^10.14.0",
     "jest": "^30.5.2",
     "ts-jest": "^29.4.15",
@@ -75,7 +87,15 @@
     "NOTICE"
   ],
   "peerDependencies": {
-    "@modelcontextprotocol/sdk": ">=1.17.1 <2"
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/core": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "amqplib": "^2.4.3"
+  },
+  "peerDependenciesMeta": {
+    "amqplib": {
+      "optional": true
+    }
   },
   "publishConfig": {
     "access": "public"

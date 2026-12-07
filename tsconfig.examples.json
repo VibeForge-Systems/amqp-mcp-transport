@@ -7,5 +7,5 @@
     "declarationMap": false
   },
   "include": ["examples/**/*", "src/**/*"],
-  "exclude": ["node_modules", "dist", "dist-examples", "src/**/__tests__/**/*", "src/transports/deprecated/**/*"]
+  "exclude": ["node_modules", "dist", "dist-examples", "src/**/__tests__/**/*"]
 }
