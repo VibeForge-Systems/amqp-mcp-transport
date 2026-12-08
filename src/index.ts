@@ -10,8 +10,11 @@
  * - `AmqpClientTransport`: a v2 SDK `Transport` over the binding;
  * - `connectAmqpClient(options)`: the convenience constructor for a client.
  *
- * Until they land, this entry exports nothing. The other entries are `./binding` (pure wire
- * rules), `./bus` (the cross-instance event bus) and `./testing` (an in-memory broker double).
+ * Until then, this entry exports nothing. serveAmqp is built (src/serving) and driven by the
+ * conformance suite, but it is not exported here yet: exporting it would make this entry load
+ * amqplib, which is an optional peer, and that choice is left to the release-prep task. The other
+ * entries are `./binding` (pure wire rules), `./bus` (the cross-instance event bus) and
+ * `./testing` (an in-memory broker double).
  *
  * Version 1.x, the 2025-era transports for SDK 1.x, is maintained on the `release/1.x` branch
  * and published from it.
