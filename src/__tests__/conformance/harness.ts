@@ -10,7 +10,9 @@
  * running, and has to pass, from then on.
  */
 
+import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import amqp, { type ChannelModel, type ConfirmChannel, type ConsumeMessage } from 'amqplib';
 import {
     buildClientNotification,
@@ -38,7 +40,7 @@ export type Capability =
     | 'legacyEra';
 
 /** The capabilities built so far. Each link adds its own, in the pull request that builds it. */
-export const BUILT: ReadonlySet<Capability> = new Set<Capability>([]);
+export const BUILT: ReadonlySet<Capability> = new Set<Capability>(['serveAmqp']);
 
 /**
  * Declare one test of a pin. It runs when everything in `needs` is built; until then it is a
@@ -60,13 +62,13 @@ export function pin(
 // ─── the server fixture ─────────────────────────────────────────────────────
 
 /**
- * The tools every fixture instance serves. The broker-level pins rely on these names and
- * behaviours; the serveAmqp link implements them in the fixture server.
+ * The tools every fixture instance serves (fixture-tools.ts). The broker-level pins rely on these
+ * names and behaviours.
  */
 export const FIXTURE_TOOLS = {
     /** readOnlyHint. Answers with its `arguments`, serialised, as text. */
     echo: 'echo',
-    /** No hints, so not idempotent. Records one side effect per execution in the dispatch log. */
+    /** No hints, so not idempotent. Each execution is a side effect, and each dispatch is in the dispatch log. */
     touch: 'touch',
     /** Not idempotent. Waits `arguments.ms`, then answers. */
     slow: 'slow',
@@ -102,7 +104,10 @@ export interface Dispatch {
 export interface InstanceHandle {
     /** `{instance}` of BINDING §2. */
     readonly instance: string;
-    /** Every request this instance dispatched to its engine, and every side effect a tool recorded. */
+    /**
+     * Every request this instance handed to its engine, once each, in order. A request the
+     * instance refused or dead-lettered without dispatching it is not in the log.
+     */
     dispatched(): Promise<Dispatch[]>;
     /** Stop consuming requests; in-flight ones finish. */
     stopConsuming(): Promise<void>;
@@ -121,12 +126,112 @@ export class NotYetBuilt extends Error {
     }
 }
 
+const FIXTURE_SERVER = join(process.cwd(), 'src', '__tests__', 'conformance', 'fixture-server.ts');
+const TS_REGISTER = join(process.cwd(), 'src', '__tests__', 'support', 'ts-register.mjs');
+const START_TIMEOUT_MS = 30_000;
+const STOP_TIMEOUT_MS = 30_000;
+
+type FromInstance =
+    | { type: 'ready'; instance: string }
+    | { type: 'failed'; error: string }
+    | { type: 'dispatch'; dispatch: Dispatch }
+    | { type: 'reply'; id: number };
+
 /**
- * Start one fixture server instance. The serveAmqp link implements this: a child process that
- * runs `serveAmqp` with the {@link FIXTURE_TOOLS} and reports its dispatches back.
+ * Start one fixture server instance: a child process (fixture-server.ts, run from source through
+ * support/ts-loader.mjs) that runs `serveAmqp` with the {@link FIXTURE_TOOLS}, on the test broker,
+ * and reports each dispatch to this process as it happens.
+ *
+ * The legacy era is not built yet: asking for it throws {@link NotYetBuilt}, so a pin that needs
+ * it can never run against a server that does not serve it.
  */
-export async function startInstance(_options: InstanceOptions): Promise<InstanceHandle> {
-    throw new NotYetBuilt('serveAmqp');
+export async function startInstance(options: InstanceOptions): Promise<InstanceHandle> {
+    if (options.legacy === 'serve') throw new NotYetBuilt('legacyEra');
+    const child: ChildProcess = fork(FIXTURE_SERVER, [], {
+        execArgv: ['--import', TS_REGISTER],
+        env: {
+            ...process.env,
+            CONFORMANCE_INSTANCE: JSON.stringify({
+                names: options.names,
+                ...(options.requestStateKey !== undefined && { requestStateKey: options.requestStateKey }),
+                ...(options.maxListenMs !== undefined && { maxListenMs: options.maxListenMs }),
+            }),
+        },
+        stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    const log: Dispatch[] = [];
+    const waiting = new Map<number, () => void>();
+    let nextId = 1;
+    let exited = false;
+    const exit = new Promise<void>((resolve) => child.once('exit', () => {
+        exited = true;
+        for (const done of waiting.values()) done();
+        waiting.clear();
+        resolve();
+    }));
+
+    const instance = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`fixture instance did not start within ${START_TIMEOUT_MS} ms`));
+        }, START_TIMEOUT_MS);
+        child.on('message', (raw) => {
+            const message = raw as FromInstance;
+            switch (message.type) {
+                case 'ready':
+                    clearTimeout(timer);
+                    resolve(message.instance);
+                    break;
+                case 'failed':
+                    clearTimeout(timer);
+                    reject(new Error(`fixture instance failed to start: ${message.error}`));
+                    break;
+                case 'dispatch':
+                    log.push(message.dispatch);
+                    break;
+                case 'reply':
+                    waiting.get(message.id)?.();
+                    waiting.delete(message.id);
+                    break;
+            }
+        });
+        void exit.then(() => {
+            clearTimeout(timer);
+            reject(new Error('fixture instance exited before it was ready'));
+        });
+    });
+
+    /** Send a command and wait for its reply; IPC is ordered, so earlier dispatches are in the log by then. */
+    const command = (op: string, extra: Record<string, unknown> = {}): Promise<void> => {
+        if (exited) return Promise.resolve();
+        const id = nextId++;
+        return new Promise<void>((resolve) => {
+            waiting.set(id, resolve);
+            child.send({ op, id, ...extra });
+        });
+    };
+
+    return {
+        instance,
+        dispatched: async () => {
+            await command('sync');
+            return [...log];
+        },
+        stopConsuming: () => command('stopConsuming'),
+        changed: (kind) => command('changed', { kind }),
+        stop: async () => {
+            if (exited) return;
+            const timer = setTimeout(() => child.kill('SIGKILL'), STOP_TIMEOUT_MS);
+            await command('stop');
+            await exit;
+            clearTimeout(timer);
+        },
+        kill: async () => {
+            if (exited) return;
+            child.kill('SIGKILL');
+            await exit;
+        },
+    };
 }
 
 // ─── a raw client on the wire ───────────────────────────────────────────────
