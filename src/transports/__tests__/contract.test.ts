@@ -15,7 +15,7 @@
 import { AMQPClientTransport } from "../amqp-client-transport";
 import { AMQPServerTransport } from "../amqp-server-transport";
 import { AmqpServerRuntime, type RuntimeManagedTransport } from "../amqp-server-runtime";
-import type { AmqpRuntimeConfig, AmqpTransportStatus, ConnectableServer, JSONRPCMessage } from "../types";
+import type { AmqpRuntimeConfig, AmqpTransportStatus, ConnectableServer, JSONRPCMessage, Transport } from "../types";
 
 // ─── Mock broker ────────────────────────────────────────────────────────────
 
@@ -578,6 +578,30 @@ describe('client wire contract', () => {
         } finally {
             jest.useRealTimers();
         }
+    });
+
+    it('§3 exposes no sessionId, so the SDK runs initialize; a per-instance UUID still namespaces correlationIds', async () => {
+        const { client, channel } = await startClient();
+        const other = await startClient();
+        // The SDK's Client.connect() reads a set transport.sessionId as a reconnect and skips initialize.
+        expect((client as Transport).sessionId).toBeUndefined();
+        expect('sessionId' in client).toBe(false);
+
+        await client.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' } as JSONRPCMessage);
+        await client.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' } as JSONRPCMessage);
+        await other.client.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' } as JSONRPCMessage);
+        const prefix = (published: { options: Record<string, unknown> }) =>
+            /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-\d+-[0-9a-z]+$/
+                .exec(published.options.correlationId as string)?.[1];
+        const [first, second] = channel.published.map(prefix);
+        const [others] = other.channel.published.map(prefix);
+        expect(first).toBeDefined();
+        expect(second).toBe(first);
+        expect(others).toBeDefined();
+        expect(others).not.toBe(first);
+        expect(channel.published[0]!.options.correlationId).not.toBe(channel.published[1]!.options.correlationId);
+        await client.close();
+        await other.client.close();
     });
 
     it('rejects JSON-RPC responses: servers never initiate requests', async () => {

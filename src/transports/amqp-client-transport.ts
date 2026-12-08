@@ -15,6 +15,9 @@
  *  - Server notifications are received from `mcp.server-notification.#`.
  *  - Clients never send JSON-RPC responses: servers do not initiate requests
  *    over this transport.
+ *  - The transport exposes no `sessionId`.  The SDK's `Client.connect()` reads
+ *    a set `sessionId` as a reconnect and skips `initialize`; without one it
+ *    runs the handshake.
  *  - Reconnection is suppressed after intentional close(), and a broker-side
  *    consumer cancel is treated as a connection failure.
  */
@@ -86,8 +89,12 @@ export class AMQPClientTransport implements Transport {
     private reconnecting = false;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    /** Client-local id used to namespace correlation ids; never sent as an MCP session. */
-    sessionId: string;
+    /**
+     * Client-local id that namespaces correlation ids; it is not an MCP session.  Private, and not
+     * named `sessionId`: the SDK's `Client.connect()` skips `initialize` when the transport has a
+     * `sessionId`, which it reads as a reconnect.
+     */
+    private readonly instanceId: string;
 
     // Correlation tracking
     private pendingRequests = new Map<string, PendingRequest>();
@@ -126,7 +133,7 @@ export class AMQPClientTransport implements Transport {
         };
         this.logger = options.logger ?? createDefaultLogger('AMQP_CLIENT_TRANSPORT');
         this.routingKeyFor = createRoutingKeyResolver(this.options.routingKeyStrategy, this.logger);
-        this.sessionId = generateSessionId();
+        this.instanceId = generateSessionId();
     }
 
     private validateOptions(): void {
@@ -326,7 +333,7 @@ export class AMQPClientTransport implements Transport {
         }
         if (!this.channel) throw new Error('AMQP channel not established');
 
-        const correlationId = generateCorrelationId(this.sessionId);
+        const correlationId = generateCorrelationId(this.instanceId);
         const routingKey = this.routingKeyFor(message, 'request');
 
         this.setupRequestTimeout(correlationId, message.id, message.method);
