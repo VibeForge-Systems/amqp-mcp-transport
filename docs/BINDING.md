@@ -14,7 +14,9 @@
   [TRANSPORT_CONTRACT.md](./TRANSPORT_CONTRACT.md), and nothing here changes 1.x behaviour.
 - **Date:** 2026-10-25. Revised 2026-10-28 with five corrections found while building binding-core
   (§5.2, §6.4 item 3, §7.1, §7.4, §9.2). Revised 2026-12-07 with the legacy-era cancellation key
-  (§11 rule 5).
+  (§11 rule 5). Revised 2026-12-08, while building serveAmqp, to remove two contradictions: a
+  returned listen reply ends the stream with no teardown (§6.3 item 4), and aborted exchanges have
+  a stated fate (§7.2 item 2). Both are proposed decisions awaiting ratification.
 - **Protocol:** MCP 2026-07-28 ("modern era"). §11 also covers serving 2025-11-25 clients ("legacy
   era") alongside it.
 - **Profiles:**
@@ -268,7 +270,7 @@ sequenceDiagram
   S2->>E: evt.{svc}.tools_list_changed
   E->>S1: fan-out to every evt queue
   S1-->>C: notifications/tools/list_changed (corr=M)
-  Note over S1: lifetime elapsed, reply address gone, cancel received, or shutdown
+  Note over S1: lifetime elapsed, or shutdown
   S1-->>C: notifications/cancelled {requestId: listen id} (corr=M)
   S1-->>C: result {resultType: "complete"} (corr=M)
 ```
@@ -293,8 +295,7 @@ sequenceDiagram
      a value; 15 minutes is this binding's choice.
    - A client **MAY** request a shorter bound by setting `expiration` on the listen request. The
      server uses the smaller of the two.
-4. **Server-initiated end.** On lifetime expiry, an undeliverable reply address (§7.3), or
-   shutdown, the server:
+4. **Server-initiated end.** On lifetime expiry or shutdown, the server:
    1. **MUST** send `notifications/cancelled` with `requestId` set to the listen request's `id`
       (MCP 2026-07-28 `/basic/patterns/cancellation`);
    2. **SHOULD** then send the `subscriptions/listen` result with `resultType: "complete"` (OASIS
@@ -302,6 +303,11 @@ sequenceDiagram
    3. **MUST** send nothing further for the stream.
 
    Both messages go on the stream's channel, in that order.
+
+   When a message of the stream is returned 312 (the reply address is gone, §7.3 item 2), the
+   server **MUST** send nothing further at all, these two messages included. The client that
+   owned the address cannot receive them, and a queue later declared under the same name may
+   belong to another client.
 5. **Client view of the end.**
    - The `complete` result is the terminal message.
    - A server-sent `notifications/cancelled` for the listen means the stream is ending. A client
@@ -402,8 +408,17 @@ same across the pool (§4.1 rule 6).
 1. **Prefetch is concurrency.** An instance consumes requests with manual acknowledgement and a
    `basic.qos` prefetch equal to the number of requests it will run at once.
 2. **Ack on completion.** A request is acked only after its terminal response is
-   publisher-confirmed. The two exceptions are listen requests (§6.3, item 2) and requests dropped
-   under §6.4, item 5.
+   publisher-confirmed, with these exceptions:
+   - a listen request is acked once its acknowledgement is confirmed (§6.3 item 2);
+   - a request dropped under §6.4 item 5 is acked with no response;
+   - an exchange the instance aborts is acked, with no response, once the serving engine has
+     released it, when the abort is for a matched cancellation (§6.4 item 4), the deadline (§7.1
+     item 2), a returned reply (§7.3 item 2), a drain timeout (§7.3 item 4) or a reply the broker
+     nacked;
+   - a request still unfinished when its instance shuts down is returned to the queue, so its
+     redelivery falls under item 3.
+
+   After a connection loss nothing is acked: the broker has already requeued the delivery.
 3. **Redelivery and side effects.** When a delivery has `redelivered = true`:
    - **Re-executed:** a method other than `tools/call`, and a `tools/call` for a tool annotated
      `readOnlyHint: true` or `idempotentHint: true`.
