@@ -135,6 +135,13 @@ await client.close();
 Client and server find each other through `exchangeName` alone. `serverQueuePrefix` is required,
 but 1.x does not use it for routing.
 
+`client.connect()` runs the MCP `initialize` handshake, so `getServerCapabilities()`,
+`getServerVersion()` and `getInstructions()` return what the server declared. The handshake is a
+request, so it needs a server bound to the exchange. With none, `connect()` rejects at once with
+JSON-RPC error `-32000` (`data.reason: "no-route"`). Start the server first, or retry `connect()`
+with a new `Client` and transport. Before 1.5.0 the client skipped the handshake and `connect()`
+succeeded with no server bound.
+
 ### Keep a server up across broker outages
 
 The transport reconnects by itself and keeps its queue name. By default it tries every 5 seconds,
@@ -218,19 +225,17 @@ All traffic goes through one durable topic exchange, `${exchangeName}.mcp.routin
 - **No server-initiated requests.** Sampling and elicitation are unavailable. The server
   transport rejects an outbound request instead of publishing it.
 - **No protocol session.** All clients share one endpoint. `initialize` gates nothing, and
-  negotiated state is last-writer-wins.
-- **The SDK client skips `initialize`.** `Client.connect()` skips the handshake when its
-  transport has a `sessionId`, and `AMQPClientTransport` sets one. Calls still work, because the
-  server gates nothing on `initialize`, but `getServerCapabilities()` and `getServerVersion()`
-  return `undefined`, and `enforceStrictCapabilities` fails every call that needs a capability.
+  the server's negotiated state is last-writer-wins. Each client still learns the server's
+  capabilities and version from its own handshake.
 - **Server notifications are broadcast.** Every connected client receives every server
   notification, progress and log messages included.
 - **No delivery guarantee.** The endpoint queue is not durable. A request published while no
   server is bound fails at once: the broker returns it, and the client fails the call with
-  JSON-RPC error `-32000` (`data.reason: "no-route"`). A request in flight when the server goes
-  away is not answered. That call fails only when the SDK's own request timeout expires: 60 s by
-  default, or the `timeout` you pass per call. The transport's `responseTimeout` (30 s) reports
-  the missing response through `onerror`, but does not end the call.
+  JSON-RPC error `-32000` (`data.reason: "no-route"`). That includes the `initialize` that
+  `client.connect()` sends. A request in flight when the server goes away is not answered. That
+  call fails only when the SDK's own request timeout expires: 60 s by default, or the `timeout`
+  you pass per call. The transport's `responseTimeout` (30 s) reports the missing response
+  through `onerror`, but does not end the call.
 - **RabbitMQ only.** `amqplib` speaks AMQP 0-9.1. The examples run against RabbitMQ 3.12 and 4.4.
   Other 0-9.1 brokers are untested, and AMQP 1.0-only brokers cannot connect.
 

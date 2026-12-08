@@ -31,8 +31,11 @@ An MCP SDK `Transport` for a `Client`. `AmqpClientTransport` is the same class.
   with an `McpError` carrying that code and data.
 - **`close()`** stops reconnecting, forgets pending requests, closes the channel and connection,
   and fires `onclose` once.
-- **`sessionId`** is a client-local UUID that prefixes each request's `correlationId`. It is not
-  an MCP session. Because it is set, `Client.connect()` skips `initialize`.
+- **There is no `sessionId`** (removed in 1.5.0). `Client.connect()` reads a set `sessionId` as
+  a reconnect and skips `initialize`, so the client has none, and the SDK runs the handshake. A
+  private client-local UUID prefixes each request's `correlationId` instead. `connect()` sends
+  `initialize`, so it needs a server bound to the exchange: with none, it rejects at once with the
+  no-route error described above.
 - **`onmessage`, `onerror`, `onclose`** are the SDK's callbacks.
 
 Reconnecting gives the client a new reply queue, so a response to a request sent before the

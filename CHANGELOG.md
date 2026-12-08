@@ -13,11 +13,44 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [1.5.0] - 2026-12-07
 
-Cancellation now reaches the server. A 1.5.0 client and a 1.5.0 server are needed for it; with
-either side older, a cancellation is ignored, as before.
+Two fixes. Cancellation now reaches the server: a 1.5.0 client and a 1.5.0 server are needed for
+it; with either side older, a cancellation is ignored, as before. And the SDK client now performs
+the `initialize` handshake: only the client needs 1.5.0 for that, because every 1.x server answers
+`initialize`.
+
+**Why a minor version.** Callers can see both fixes, and the handshake fix brings two changes
+that can break a build or a startup sequence. From 1.3.0 on, such changes would normally wait for
+a major version. 2.0.0 is reserved for MCP 2026-07-28, and the handshake is fixed in 1.x rather
+than left as a documented limitation, so they ship here, named:
+- TypeScript only: `AMQPClientTransport` no longer has a public `sessionId` (see Removed).
+- `client.connect()` with no server bound now rejects, where it used to resolve (see Changed).
+
+### Changed
+
+- **`client.connect()` needs a server bound to the exchange.** It now sends `initialize`, which is
+  a request, so with no server bound the broker returns it and `connect()` rejects at once with
+  JSON-RPC error `-32000` (`data.reason: "no-route"`, `data.routingKey: "mcp.request.initialize"`).
+  The SDK then closes the transport. Before, `connect()` resolved, and the first call failed
+  instead. An application that connects before its server is up must retry.
+
+### Removed
+
+- **`AMQPClientTransport.sessionId`.** It was a client-local UUID that prefixed each request's
+  `correlationId`, never an MCP session. A private per-instance UUID does that now, so
+  correlation ids keep their form. TypeScript code that reads the property no longer compiles;
+  JavaScript code reads `undefined`. `AMQPServerTransport.sessionId`, the server's
+  endpoint-instance id, is unchanged.
 
 ### Fixed
 
+- **The SDK client performs the `initialize` handshake.** The SDK's `Client.connect()` reads a set
+  `transport.sessionId` as a reconnect and skips `initialize`, and `AMQPClientTransport` set one.
+  So an SDK client over this transport never sent `initialize` or `notifications/initialized` and
+  negotiated no protocol version; `getServerCapabilities()`, `getServerVersion()` and
+  `getInstructions()` returned `undefined`; and `enforceStrictCapabilities: true` failed every call
+  that needs a capability. Calls worked only because the server gates nothing on `initialize`
+  (TRANSPORT_CONTRACT §3). The defect was in every release from 1.0.0. Now the client has no
+  `sessionId`, and `connect()` runs the handshake. TRANSPORT_CONTRACT §3 states the client's side.
 - **`notifications/cancelled` aborts the request it names.** The server transport rewrites every
   request's id to an internal one before the SDK sees it, and left the id inside a cancellation
   alone, so the SDK never found the handler to abort and the tool ran to completion.

@@ -97,9 +97,12 @@ const result = await client.callTool({ name: "echo", arguments: { text: "hello" 
 await client.close();
 ```
 
-`Client.connect()` does not send `initialize` over this transport, so `getServerCapabilities()`
-and `getServerVersion()` return `undefined`. Calls work regardless. The README's
-[What 1.x does not do](../README.md#what-1x-does-not-do) explains why.
+`Client.connect()` sends `initialize`, then `notifications/initialized`, so
+`getServerCapabilities()`, `getServerVersion()` and `getInstructions()` return what the server
+declared. Because `initialize` is a request, `connect()` needs a server bound to the exchange. With
+none, it rejects at once with JSON-RPC error `-32000` (`data.reason: "no-route"`), and the SDK
+closes the transport. Start the server first, or retry with a new `Client` and transport. Before
+1.5.0, `connect()` skipped the handshake and succeeded with no server bound.
 
 ## Names
 

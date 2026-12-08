@@ -85,6 +85,20 @@ any prior `initialize` on the endpoint.
 All clients share one endpoint, so negotiated state (protocol version, client capabilities) is
 last-writer-wins. Clients MUST NOT assume it persists between requests.
 
+**The client performs the handshake** (from 1.5.0).
+- `AMQPClientTransport` exposes no `sessionId`. The SDK's `Client.connect()` reads a set
+  `sessionId` as a reconnect and skips `initialize`, so the client MUST NOT set one. A private
+  per-instance UUID namespaces its `correlationId`s instead, and never names a session.
+- `Client.connect()` therefore sends `initialize` under `mcp.request.initialize`, records the
+  server's capabilities, version, instructions and protocol version, and then sends
+  `notifications/initialized` under `mcp.client-notification.notifications.initialized`.
+- `initialize` is a request, so it is published `mandatory` (§6). With no server bound, the
+  broker returns it and `connect()` rejects at once with the no-route error, and the SDK closes
+  the transport. The caller retries.
+- Before 1.5.0 the client set a public `sessionId`, so `Client.connect()` sent nothing and
+  resolved with no server bound. Because the server gates nothing on `initialize`, those clients
+  are still served.
+
 ## 4. Notifications are broadcast
 
 Server notifications publish under `mcp.server-notification.<method>` to every subscribed

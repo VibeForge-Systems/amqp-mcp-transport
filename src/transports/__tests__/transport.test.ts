@@ -19,7 +19,7 @@
 
 import { AMQPClientTransport } from "../amqp-client-transport";
 import { AMQPServerTransport } from "../amqp-server-transport";
-import type { AMQPClientTransportOptions, AMQPServerTransportOptions, JSONRPCMessage } from "../types";
+import type { AMQPClientTransportOptions, AMQPServerTransportOptions, JSONRPCMessage, Transport } from "../types";
 import {
     parseMessage,
     validateAmqpConfig,
@@ -224,7 +224,8 @@ describe('AMQPClientTransport', () => {
 
     describe('Instantiation', () => {
         it('creates an instance', () => expect(new AMQPClientTransport(opts)).toBeInstanceOf(AMQPClientTransport));
-        it('generates UUID v4 sessionId (M6)', () => expect(new AMQPClientTransport(opts).sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/));
+        it('exposes no sessionId, so the SDK runs initialize', () => expect((new AMQPClientTransport(opts) as Transport).sessionId).toBeUndefined());
+        it('generates a UUID v4 instance id (M6)', () => expect((new AMQPClientTransport(opts) as any).instanceId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/));
         it('rejects missing amqpUrl', () => expect(() => new AMQPClientTransport({ ...opts, amqpUrl: '' })).toThrow('amqpUrl'));
         it('rejects missing serverQueuePrefix', () => expect(() => new AMQPClientTransport({ ...opts, serverQueuePrefix: '' } as any)).toThrow('serverQueuePrefix'));
         it('rejects missing exchangeName', () => expect(() => new AMQPClientTransport({ ...opts, exchangeName: '' })).toThrow('exchangeName'));

@@ -32,8 +32,9 @@ The SDK calls `transport.start()`, so broker errors surface from `client.connect
 
 ## Calls fail at once with `No MCP server is bound to exchange '…'`
 
-The error is `MCP error -32000`, with `data.reason` `"no-route"`. No queue was bound for the
-request's routing key, so the broker returned the request. Either:
+The error is `MCP error -32000`, with `data.reason` `"no-route"`. From 1.5.0, `client.connect()`
+fails this way too, because it sends `initialize` (`data.routingKey` is `mcp.request.initialize`).
+No queue was bound for the request's routing key, so the broker returned the request. Either:
 
 1. **No server is bound to the exchange.** The two sides use different `exchangeName` values, or
    the server is not running. `data.exchange` names the exchange the client used. Check the
@@ -69,10 +70,12 @@ through `onerror` as `Received a response for an unknown message ID`. Give each 
 
 ## `getServerCapabilities()` returns `undefined`
 
-Expected in 1.x. `Client.connect()` skips `initialize` because `AMQPClientTransport` sets
-`sessionId`, so the client never learns the server's capabilities, version or instructions. Calls
-work regardless. Do not enable `enforceStrictCapabilities`: with no capabilities recorded, it
-fails every call that needs one.
+The client is older than 1.5.0. Before 1.5.0, `AMQPClientTransport` set a public `sessionId`, and
+`Client.connect()` reads a set `sessionId` as a reconnect and skips `initialize`, so the client
+never learned the server's capabilities, version or instructions. Calls still worked, because the
+server gates nothing on `initialize`, but `enforceStrictCapabilities` failed every call that needs
+a capability. Upgrade the client to 1.5.0, which has no `sessionId` and runs the handshake. The
+server's version does not matter: every 1.x server answers `initialize`.
 
 ## `Server-initiated requests are not supported over the AMQP transport`
 

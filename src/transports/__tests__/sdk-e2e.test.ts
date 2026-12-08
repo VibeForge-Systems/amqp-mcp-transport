@@ -3,11 +3,12 @@
  * in-memory broker that implements topic routing, exclusive queues and
  * direct queue delivery.  Proves the id rewrite survives the SDK's own
  * request/response bookkeeping (relatedRequestId), not just a hand-driven
- * mock.
+ * mock, and that Client.connect() runs the initialize handshake.
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { AMQPClientTransport } from "../amqp-client-transport";
 import { AMQPServerTransport } from "../amqp-server-transport";
@@ -29,6 +30,8 @@ function topicMatches(pattern: string, key: string): boolean {
 function createBroker() {
     const queues = new Map<string, Array<(d: Delivery) => void>>();
     const bindings: Array<{ exchange: string; queue: string; pattern: string }> = [];
+    // Every publish to an exchange, in order: what went over the wire.
+    const published: Array<{ routingKey: string; method: unknown }> = [];
     let seq = 0;
     const deliver = (queue: string, content: Buffer, properties: Record<string, unknown>) => {
         for (const consumer of queues.get(queue) ?? []) {
@@ -52,6 +55,7 @@ function createBroker() {
             async bindQueue(queue: string, exchange: string, pattern: string) { bindings.push({ exchange, queue, pattern }); },
             async consume(queue: string, cb: (d: Delivery) => void) { queues.get(queue)!.push(cb); return { consumerTag: queue }; },
             publish(exchange: string, routingKey: string, content: Buffer, options: Record<string, unknown> = {}) {
+                published.push({ routingKey, method: (JSON.parse(content.toString()) as { method?: unknown }).method });
                 let routed = false;
                 for (const b of bindings) {
                     if (b.exchange === exchange && topicMatches(b.pattern, routingKey)) {
@@ -77,9 +81,14 @@ function createBroker() {
         };
     };
     return {
+        published,
         connect: async () => ({ async createChannel() { return channel() as any; }, on() {}, async close() {} }),
     };
 }
+
+const until = async (condition: () => boolean) => {
+    for (let i = 0; i < 100 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+};
 
 describe('SDK end-to-end over an in-memory broker', () => {
     it('two concurrent SDK clients reusing the same request ids each get their own results', async () => {
@@ -120,21 +129,68 @@ describe('SDK end-to-end over an in-memory broker', () => {
         await server.close();
     });
 
-    it('a client with no server bound fails at once instead of waiting for the SDK timeout', async () => {
+    it('Client.connect() runs the initialize handshake: the client learns the server\'s version, capabilities and instructions', async () => {
+        const broker = createBroker();
+        const base = { amqpUrl: 'amqp://broker', exchangeName: 'e2e-initialize' };
+
+        const server = new McpServer({ name: 'e2e-server', version: '2.3.4' }, { instructions: 'Call echo.' });
+        server.tool('echo', { text: z.string() }, async ({ text }) => ({ content: [{ type: 'text', text }] }));
+        let initialized = 0;
+        server.server.oninitialized = () => { initialized += 1; };
+        const serverTransport = new AMQPServerTransport({ ...base, queuePrefix: 'e2e' });
+        serverTransport._connectFn = broker.connect;
+        await server.connect(serverTransport);
+
+        const transport = new AMQPClientTransport({ ...base, serverQueuePrefix: 'e2e' });
+        transport._connectFn = broker.connect;
+        // Strict capabilities refuses any call the server did not declare a capability for.
+        const client = new Client({ name: 'e2e-client', version: '1.0.0' }, { enforceStrictCapabilities: true });
+        await client.connect(transport);
+
+        // What only an initialize result carries.
+        expect(client.getServerVersion()).toEqual({ name: 'e2e-server', version: '2.3.4' });
+        expect(client.getServerCapabilities()).toMatchObject({ tools: {} });
+        expect(client.getInstructions()).toBe('Call echo.');
+        expect(transport.protocolVersion).toBe(LATEST_PROTOCOL_VERSION);
+
+        // The server saw the client's initialize, then its notifications/initialized.
+        await until(() => initialized > 0);
+        expect(initialized).toBe(1);
+        expect(server.server.getClientVersion()).toEqual({ name: 'e2e-client', version: '1.0.0' });
+
+        const result = await client.callTool({ name: 'echo', arguments: { text: 'strict' } });
+        expect(result.content).toEqual([{ type: 'text', text: 'strict' }]);
+        expect(broker.published.map((p) => p.routingKey)).toEqual([
+            'mcp.request.initialize',
+            'mcp.client-notification.notifications.initialized',
+            'mcp.request.tools.call',
+        ]);
+
+        await client.close();
+        await server.close();
+    });
+
+    it('with no server bound, Client.connect() fails at once on initialize instead of waiting for the SDK timeout', async () => {
         const broker = createBroker();
         const transport = new AMQPClientTransport({ amqpUrl: 'amqp://broker', exchangeName: 'e2e-no-server', serverQueuePrefix: 'e2e' });
         transport._connectFn = broker.connect;
+        let closed = 0;
         const client = new Client({ name: 'e2e-client', version: '1.0.0' });
-        await client.connect(transport);
+        client.onclose = () => { closed += 1; };
 
-        // No queue is bound for the request. Without the broker's return, the call
-        // would wait out the SDK's 60 s request timeout.
+        // No queue is bound for initialize. Without the broker's return, connect() would
+        // wait out the SDK's 60 s request timeout.
         const started = Date.now();
-        await expect(client.listTools()).rejects.toMatchObject({
+        await expect(client.connect(transport)).rejects.toMatchObject({
             code: -32000,
-            data: { reason: 'no-route', routingKey: 'mcp.request.tools.list' },
+            data: { reason: 'no-route', routingKey: 'mcp.request.initialize' },
         });
         expect(Date.now() - started).toBeLessThan(1_000);
-        await client.close();
+        expect(broker.published.map((p) => p.method)).toEqual(['initialize']);
+
+        // The SDK closes the transport when initialize fails.
+        await until(() => closed > 0);
+        expect(closed).toBe(1);
+        await expect(transport.send({ jsonrpc: '2.0', id: 9, method: 'tools/list' })).rejects.toThrow('Transport not connected');
     });
 });
