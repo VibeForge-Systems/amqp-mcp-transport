@@ -21,6 +21,13 @@ updates:
       # Every TypeScript major (6 and 7 today) waits until ts-jest and typescript-eslint support it.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # The SDK dev dependencies stay pinned exactly at the floor of the ^2.4.0 peer range, so the
+      # lockfile tests the oldest SDK the package supports (the package-shape gate enforces this).
+      # The newest 2.x is tested on every push by the sdk-range gate. Raise the floor by hand, as a
+      # deliberate change to the peer range, never from a version bump.
+      - dependency-name: "@modelcontextprotocol/server"
+      - dependency-name: "@modelcontextprotocol/client"
+      - dependency-name: "@modelcontextprotocol/core"
   - package-ecosystem: github-actions
     directory: /
     schedule:
