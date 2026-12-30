@@ -24,11 +24,13 @@ The SDK calls `transport.start()`, so broker errors surface from `client.connect
 | Error | Cause |
 | --- | --- |
 | `ECONNREFUSED` | Nothing listens at the host and port in `amqpUrl`. Check that the broker runs, and the port: 5672 for `amqp://`, usually 5671 for `amqps://`. |
+| `connect ETIMEDOUT` | The host did not answer within `connectTimeout` (30 seconds by default), or something other than a broker accepted the connection. |
+| `Invalid AMQP URL`, or `… has an '@' after its host` | Usually a reserved character such as `/`, `#`, `?` or `@` in the password. Percent-encode it. The error never quotes the URL. |
 | `ACCESS_REFUSED` (403) | Wrong username or password. RabbitMQ's `guest` user can only connect from localhost. |
 | `NOT_ALLOWED` (530) on vhost | The virtual host in the URL path does not exist, or the user has no permissions on it. |
 | `PRECONDITION_FAILED` (406) on the exchange | Something else declared `mcp.examples.mcp.routing` with a different type or durability. Delete it, or pick another `exchangeName`. |
 | TLS errors such as `self-signed certificate` | The broker's certificate does not chain to a trusted CA. Set `NODE_EXTRA_CA_CERTS`. A TLS handshake against a plain `amqp` port fails too. |
-| `Invalid AMQP server transport configuration` | Thrown by the server constructor: a URL scheme other than `amqp:` or `amqps:`, `reconnectDelay` under 1000, or `maxReconnectAttempts` or `prefetchCount` under 1. Under `AmqpServerRuntime` it arrives in `start()`'s `result.error` instead, and recovery retries it forever. |
+| `Invalid AMQP server transport configuration` | Thrown by the server constructor: a URL scheme other than `amqp:` or `amqps:`, `reconnectDelay` under 1000, `maxReconnectAttempts` or `prefetchCount` under 1, or an unusable `maxInFlightRequests`, `maxRoutes` or `connectTimeout`. Under `AmqpServerRuntime` it arrives in `start()`'s `result.error` instead, and recovery retries it forever. |
 
 ## Calls fail at once with `No MCP server is bound to exchange '…'`
 
@@ -42,6 +44,13 @@ No queue was bound for the request's routing key, so the broker returned the req
 2. **A custom `routingKeyStrategy` left its namespace.** `data.routingKey` shows the key. A request
    key must start with `mcp.request.`. The transport also logs a warning the first time.
 
+## Calls fail at once with `Server busy: too many requests in progress`
+
+The error is `MCP error -32010`, with `data.reason` `"server-busy"`. The server already had
+`maxInFlightRequests` requests in progress (100 by default), so it did not run this one. Retry it
+after a delay. If it happens under normal load, raise `maxInFlightRequests`. A tool that never
+finishes holds its place until the client cancels or `messageTTL` passes.
+
 ## Calls hang, then fail with `MCP error -32001: Request timed out`
 
 The SDK gave up after its request timeout, 60 seconds unless you passed `timeout`. The request
@@ -52,7 +61,9 @@ reached a server, but no response came back:
 2. **The tool is slower than the timeout.** Pass a larger `timeout` to the call. From 1.5.0, on
    both sides, the SDK's cancellation aborts the tool's `extra.signal`; a tool that ignores it
    still runs to completion.
-3. **The response was dropped.** A response over the client's `maxMessageSize` is discarded. See
+3. **The server refused the request** because it was not valid JSON-RPC or lacked `replyTo` or
+   `correlationId`. Its `onerror` says so. The SDK client never sends one.
+4. **The response was dropped.** A response over the client's `maxMessageSize` is discarded. See
    below.
 
 ## `Request timeout after 30000ms` in `onerror`, but the call succeeds

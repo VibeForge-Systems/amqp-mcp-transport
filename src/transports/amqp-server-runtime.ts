@@ -17,6 +17,7 @@
  */
 
 import { AMQPServerTransport } from "./amqp-server-transport.js";
+import { safeError } from "./connection.js";
 import type {
     AMQPServerTransportOptions,
     AmqpRecoveryStatus,
@@ -101,6 +102,9 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
             exchangeName: config.exchange,
             queuePrefix: config.queuePrefix,
             prefetchCount: config.prefetch,
+            maxInFlightRequests: config.maxInFlightRequests,
+            maxRoutes: config.maxRoutes,
+            connectTimeout: config.connectTimeout,
             reconnectDelay: config.reconnectDelay,
             maxReconnectAttempts: config.maxReconnectAttempts,
             messageTTL: config.messageTTL,
@@ -230,7 +234,7 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
         try {
             await this.attachTransport(this.config);
         } catch (error) {
-            const resolved = error instanceof Error ? error : new Error(String(error));
+            const resolved = safeError(error, this.config.url);
             this.updateRecoveryStatus({ lastError: resolved.message });
 
             if (recoveryConfig.maxRetries >= 0 && this.recoveryAttempt >= recoveryConfig.maxRetries) {
@@ -297,7 +301,7 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
 
             return { mode: 'amqp', started: true, details: 'AMQP transport started' };
         } catch (error) {
-            const resolved = error instanceof Error ? error : new Error(String(error));
+            const resolved = safeError(error, config.url);
             this.scheduleRecovery(resolved);
             return {
                 mode: 'amqp',
@@ -339,8 +343,18 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
      * Publish a server notification (e.g. `notifications/tools/list_changed`)
      * through the current transport.  Server-initiated requests are not
      * supported, so only notifications are accepted.
+     *
+     * While the runtime is started but no transport is attached, a notification is dropped:
+     * no client could receive it, and an outage must not surface as an error in whatever
+     * application code announced a change.  Before start() and after stop() it throws.
      */
     async send(message: JSONRPCNotification, options?: { relatedRequestId?: RequestId }): Promise<void> {
+        if (!this.transport && this.config && !this.stopping) {
+            this.runtimeOptions.logger?.debug('Dropped a server notification: the AMQP transport is not attached', {
+                method: message.method,
+            });
+            return;
+        }
         if (!this.transport?.send) {
             throw new Error('AMQP transport not initialized');
         }

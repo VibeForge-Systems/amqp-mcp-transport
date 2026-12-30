@@ -22,8 +22,7 @@
 # NOT COVERED BY THIS GATE — keep this current:
 #   - The Node matrix. The old CI ran the tests on Node 22.x and 24.x; this runs
 #     whatever node is on PATH. package.json declares engines.node >=22.
-#   - A live broker. The tests inject a fake AMQP connection, as they did in CI;
-#     the examples are built, not run against RabbitMQ.
+#   - The examples against a live broker: they are built, not run.
 #   - A clean checkout for most checks. sdk-floor runs in a throwaway worktree of
 #     HEAD; everything else runs in your working tree. Use --pristine for a run
 #     against exactly what is committed.
@@ -228,6 +227,33 @@ checks:
     mirrors: .github/workflows/ci.yml (test job, "npm test")
     run: |
       npm test
+
+  - id: broker
+    desc: the integration broker is RabbitMQ 4.x and answers rabbitmq-diagnostics -q ping
+    stage: push
+    probe: test "$(docker inspect -f '{{.State.Running}}' "${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}" 2>/dev/null)" = true
+    install: ".vibeforge/rabbitmq.sh up (or export VF_RABBITMQ_CONTAINER to name a running RabbitMQ 4.x container)"
+    why: |
+      A missing broker is a SKIP, and a SKIP fails the bar: no broker means the
+      integration suite did not run, and that is a coverage gap, never a pass.
+    run: |
+      "$VF_ROOT/.vibeforge/rabbitmq.sh" ping
+
+  - id: integration
+    desc: the integration suite (*.int.test.ts) against the RabbitMQ 4.x broker
+    stage: push
+    probe: test "$(docker inspect -f '{{.State.Running}}' "${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}" 2>/dev/null)" = true
+    install: ".vibeforge/rabbitmq.sh up (or export VF_RABBITMQ_CONTAINER to name a running RabbitMQ 4.x container)"
+    timeout: 900
+    why: |
+      Unit tests inject fakes, and a fake broker agrees with whatever the code
+      assumes. These run against the real one, and against the published 1.5.0
+      on the other end of the wire. They connect with AMQP_TEST_URL, or
+      AMQP_TEST_HOST/PORT/USER/PASS (src/transports/__tests__/support/broker.ts).
+      Some break the network on purpose through an in-process TCP proxy, so
+      recovery is tested against real connection loss.
+    run: |
+      npm run test:integration
 
   - id: sdk-floor
     desc: typecheck and tests at the SDK peer floor, @modelcontextprotocol/sdk 1.17.1 with zod 3

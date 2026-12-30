@@ -183,14 +183,22 @@ describe('§2 per-request correlation', () => {
         await transport.close();
     });
 
-    it('a request without both replyTo and correlationId is delivered but never answerable', async () => {
+    it.each([
+        ['neither property', {}],
+        ['no correlationId', { replyTo: 'amq.gen-r' }],
+        ['no replyTo', { correlationId: 'c' }],
+        ['empty properties', { correlationId: '', replyTo: '' }],
+    ])('a request with %s is refused before the server sees it', async (_label, properties) => {
         const { transport, channel, queueName } = await startServer();
-        let seen: JSONRPCMessage | undefined;
-        transport.onmessage = (message) => { seen = message; };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 5, method: 'tools/list' }, { replyTo: 'r-only' });
-        expect(seen).toBeDefined();
-        await expect(transport.send({ jsonrpc: '2.0', id: 5, result: {} } as JSONRPCMessage, { relatedRequestId: 5 }))
-            .rejects.toThrow(/No routing info/);
+        const seen = jest.fn();
+        const onerror = jest.fn();
+        transport.onmessage = seen;
+        transport.onerror = onerror;
+        // An id in the form of this server's own internal ids, which must never enter the SDK.
+        channel.deliver(queueName, { jsonrpc: '2.0', id: `amqp-${transport.sessionId}-1`, method: 'tools/call' }, properties);
+        expect(seen).not.toHaveBeenCalled();
+        expect(onerror.mock.calls[0]![0].message).toMatch(/without both replyTo and correlationId/);
+        expect(channel.nacked).toEqual([expect.objectContaining({ requeue: false })]);
         expect(channel.sentToQueue).toHaveLength(0);
         await transport.close();
     });
@@ -305,6 +313,182 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
     });
 });
 
+// ─── §2, §6 What the server refuses, and what it holds in memory ────────────
+
+const routesOf = (transport: AMQPServerTransport) =>
+    (transport as unknown as { routingInfoStore: Map<unknown, unknown> }).routingInfoStore;
+
+describe('§6 a refused message leaves nothing behind', () => {
+    const secret = 'text-of-the-refused-message';
+    it.each<[string, unknown]>([
+        ['an object id', { jsonrpc: '2.0', id: { a: secret }, method: 'tools/list' }],
+        ['an array id', { jsonrpc: '2.0', id: [secret], method: 'tools/list' }],
+        ['a null id', { jsonrpc: '2.0', id: null, method: 'tools/list' }],
+        ['a boolean id', { jsonrpc: '2.0', id: true, method: 'tools/list' }],
+        ['a number id that is not finite', Buffer.from('{"jsonrpc":"2.0","id":1e999,"method":"tools/list"}')],
+        ['a string id over 256 characters', { jsonrpc: '2.0', id: secret + 'x'.repeat(256), method: 'tools/list' }],
+        ['a result', { jsonrpc: '2.0', id: 1, result: { secret } }],
+        ['an error', { jsonrpc: '2.0', id: 1, error: { code: 1, message: secret } }],
+        ['a result without an id', { jsonrpc: '2.0', result: { secret } }],
+        ['a method and a result', { jsonrpc: '2.0', id: 1, method: 'tools/list', result: { secret } }],
+        ['a member JSON-RPC does not have', { jsonrpc: '2.0', id: 1, method: 'tools/list', extra: secret }],
+        ['params that are not an object', { jsonrpc: '2.0', id: 1, method: 'tools/list', params: secret }],
+        ['a bad jsonrpc value', { jsonrpc: secret, id: 1, method: 'tools/list' }],
+        ['no JSON', Buffer.from(secret)],
+    ])('%s', async (_label, body) => {
+        const { transport, channel, queueName } = await startServer();
+        const seen = jest.fn();
+        const errors: Error[] = [];
+        transport.onmessage = seen;
+        transport.onerror = (error) => { errors.push(error); };
+        channel.deliver(queueName, body, { correlationId: 'c', replyTo: 'amq.gen-r' });
+
+        expect(seen).not.toHaveBeenCalled();
+        expect(channel.nacked).toEqual([expect.objectContaining({ requeue: false })]);
+        expect(routesOf(transport).size).toBe(0);
+        // Reported once, without quoting the message, and not as the connection's state.
+        expect(errors).toHaveLength(1);
+        expect(errors[0]!.message).not.toContain('text-of');
+        expect(transport.getStatus()).toMatchObject({ connected: true, error: undefined });
+        await transport.close();
+    });
+
+    it('accepts an id of 256 characters, and restores it on the response', async () => {
+        const { transport, channel, queueName } = await startServer();
+        let internalId = '';
+        transport.onmessage = (message) => { internalId = (message as { id: string }).id; };
+        const id = 'i'.repeat(256);
+        channel.deliver(queueName, { jsonrpc: '2.0', id, method: 'tools/list' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
+        await transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage);
+        expect(bodyOf(channel.sentToQueue[0]!).id).toBe(id);
+        await transport.close();
+    });
+
+    it('1,000 response-shaped messages and 1,000 requests that are then cancelled leave no route', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const seen: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { seen.push(message); };
+        transport.onerror = () => undefined;
+        for (let i = 0; i < 1_000; i++) {
+            const correlationId = `c${i}`;
+            channel.deliver(queueName, { jsonrpc: '2.0', id: i, result: {} }, { correlationId, replyTo: 'amq.gen-r' });
+            channel.deliver(queueName, { jsonrpc: '2.0', id: i, method: 'tools/call' }, { correlationId, replyTo: 'amq.gen-r' });
+            channel.deliver(
+                queueName,
+                { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: i } },
+                { headers: { 'mcp-request-message-id': correlationId } },
+            );
+        }
+        expect(seen).toHaveLength(2_000); // every request, and its cancellation
+        expect(channel.sentToQueue).toHaveLength(0);
+        expect(routesOf(transport).size).toBe(0);
+        await transport.close();
+    });
+
+    it('a cancellation the SDK would ignore is refused, and the request is still answerable', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const seen: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { seen.push(message); };
+        transport.onerror = () => undefined;
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/call' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
+        channel.deliver(
+            queueName,
+            { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1, reason: 5 } },
+            { headers: { 'mcp-request-message-id': 'c' } },
+        );
+        expect(seen).toHaveLength(1);
+        await transport.send({ jsonrpc: '2.0', id: (seen[0] as { id: string }).id, result: {} } as JSONRPCMessage);
+        expect(channel.sentToQueue).toHaveLength(1);
+        await transport.close();
+    });
+
+    it('a handler that throws synchronously leaves no route', async () => {
+        const { transport, channel, queueName } = await startServer();
+        transport.onmessage = () => { throw new Error('boom'); };
+        transport.onerror = () => undefined;
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/call' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
+        expect(routesOf(transport).size).toBe(0);
+        await transport.close();
+    });
+});
+
+describe('§6 requests in progress are limited', () => {
+    async function startLimited(limits: { maxInFlightRequests?: number; maxRoutes?: number }) {
+        const channel = createMockChannel();
+        const warnings: Array<{ message: string; context: unknown }> = [];
+        const transport = new AMQPServerTransport({
+            ...serverOptions,
+            ...limits,
+            logger: { ...silentLogger(), warn: (message: string, context?: unknown) => { warnings.push({ message, context }); } },
+        });
+        transport._connectFn = async () => createMockConnection(channel) as any;
+        await transport.start();
+        const seen: string[] = [];
+        transport.onmessage = (message) => { seen.push((message as { id: string }).id); };
+        const request = (i: number) => channel.deliver(
+            `test.queue.requests.${transport.sessionId}`,
+            { jsonrpc: '2.0', id: i, method: 'tools/call' },
+            { correlationId: `c${i}`, replyTo: `amq.gen-${i}` },
+        );
+        return { transport, channel, seen, request, warnings };
+    }
+
+    const busy = { code: -32010, message: expect.stringMatching(/busy/i), data: { reason: 'server-busy' } };
+
+    it('50 requests whose handler never finishes: the limit reaches the server, the rest get a busy error', async () => {
+        const { transport, channel, seen, request, warnings } = await startLimited({ maxInFlightRequests: 8 });
+        for (let i = 0; i < 50; i++) request(i);
+
+        expect(seen).toHaveLength(8);
+        expect(routesOf(transport).size).toBe(8);
+        expect(channel.sentToQueue).toHaveLength(42);
+        expect(channel.sentToQueue[0]).toMatchObject({ queue: 'amq.gen-8', options: { correlationId: 'c8' } });
+        expect(bodyOf(channel.sentToQueue[0]!)).toEqual({ jsonrpc: '2.0', id: 8, error: busy });
+        expect(channel.acked).toHaveLength(50);
+        expect(channel.nacked).toHaveLength(0);
+        // One line, not 42.
+        expect(warnings).toEqual([{ message: expect.stringMatching(/limit is reached/), context: { limit: 8, refused: 1 } }]);
+
+        // An answer makes room for one more.
+        await transport.send({ jsonrpc: '2.0', id: seen[0]!, result: {} } as JSONRPCMessage);
+        request(50);
+        request(51);
+        expect(seen).toHaveLength(9);
+        expect(bodyOf(channel.sentToQueue.at(-1)!)).toEqual({ jsonrpc: '2.0', id: 51, error: busy });
+        await transport.close();
+    });
+
+    it('defaults to 100 requests in progress', async () => {
+        const { transport, seen, request } = await startLimited({});
+        for (let i = 0; i < 101; i++) request(i);
+        expect(seen).toHaveLength(100);
+        await transport.close();
+    });
+
+    it('holds at most 10,000 routes by default, however high the in-flight limit', async () => {
+        const { transport, channel, seen, request } = await startLimited({ maxInFlightRequests: 1_000_000 });
+        for (let i = 0; i < 10_001; i++) request(i);
+        expect(seen).toHaveLength(10_000);
+        expect(routesOf(transport).size).toBe(10_000);
+        expect(bodyOf(channel.sentToQueue[0]!)).toEqual({ jsonrpc: '2.0', id: 10_000, error: busy });
+        await transport.close();
+    });
+
+    it('maxRoutes lowers the cap', async () => {
+        const { transport, seen, request } = await startLimited({ maxRoutes: 3 });
+        for (let i = 0; i < 5; i++) request(i);
+        expect(seen).toHaveLength(3);
+        await transport.close();
+    });
+
+    it.each([
+        ['maxInFlightRequests', 0], ['maxInFlightRequests', 1.5], ['maxInFlightRequests', NaN],
+        ['maxRoutes', 0], ['connectTimeout', -1], ['connectTimeout', NaN], ['connectTimeout', 2 ** 31],
+    ])('rejects %s: %p', (option, value) => {
+        expect(() => new AMQPServerTransport({ ...serverOptions, [option]: value })).toThrow(/must be an integer/);
+    });
+});
+
 // ─── §3 No protocol session ─────────────────────────────────────────────────
 
 describe('§3 no protocol session', () => {
@@ -351,6 +535,46 @@ describe('§4 notifications are broadcast, never addressed', () => {
         await transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage, { relatedRequestId: internalId });
         expect(channel.sentToQueue[0]).toMatchObject({ queue: 'r3', options: { correlationId: 'c3' } });
         await transport.close();
+    });
+});
+
+describe('§4 while not connected', () => {
+    const listChanged = { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } as const;
+
+    it('a notification is dropped, and a response rejects and frees its slot', async () => {
+        const { transport, channel, connection, queueName } = await startServer();
+        let internalId = '';
+        transport.onmessage = (message) => { internalId = (message as { id: string }).id; };
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/call' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
+        connection.emit('close');
+
+        await expect(transport.send(listChanged)).resolves.toBeUndefined();
+        await expect(transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage)).rejects.toThrow('Transport not connected');
+        expect(routesOf(transport).size).toBe(0);
+        expect([...channel.published, ...channel.sentToQueue]).toHaveLength(0);
+        await transport.close();
+        await expect(transport.send(listChanged)).resolves.toBeUndefined();
+    });
+
+    it('a notification is dropped when the channel turns out to be closed', async () => {
+        const { transport, channel } = await startServer();
+        channel.publish = () => { throw new Error('Channel closed'); };
+        await expect(transport.send(listChanged)).resolves.toBeUndefined();
+        await transport.close();
+    });
+
+    it('the runtime drops a notification between transports, and throws when it is not running', async () => {
+        const runtime = new AmqpServerRuntime();
+        await expect(runtime.send(listChanged)).rejects.toThrow('not initialized');
+        runtime._transportFactory = () => ({
+            start: async () => { throw new Error('broker unavailable'); },
+            close: async () => undefined,
+            getStatus: () => ({ enabled: true, connected: false }),
+        });
+        await runtime.start({ create: async () => createMockServer() as any }, runtimeConfig);
+        await expect(runtime.send(listChanged)).resolves.toBeUndefined();
+        await runtime.stop();
+        await expect(runtime.send(listChanged)).rejects.toThrow('not initialized');
     });
 });
 
@@ -450,6 +674,29 @@ describe('connection lifecycle', () => {
             await transport.close();
         });
 
+        it('holds no routes once it has given up reconnecting', async () => {
+            const channel = createMockChannel();
+            const connection = createMockConnection(channel);
+            const transport = new AMQPServerTransport({ ...serverOptions, reconnectDelay: 1000, maxReconnectAttempts: 1 });
+            transport._connectFn = async () => connection as any;
+            transport.onmessage = () => undefined;
+            const onclose = jest.fn();
+            transport.onclose = onclose;
+            await transport.start();
+            channel.deliver(
+                `test.queue.requests.${transport.sessionId}`,
+                { jsonrpc: '2.0', id: 1, method: 'tools/call' },
+                { correlationId: 'c', replyTo: 'amq.gen-r' },
+            );
+            expect(routesOf(transport).size).toBe(1);
+
+            transport._connectFn = async () => { throw new Error('broker unavailable'); };
+            connection.emit('close');
+            await jest.advanceTimersByTimeAsync(1000);
+            expect(onclose).toHaveBeenCalledTimes(1);
+            expect(routesOf(transport).size).toBe(0);
+        });
+
         it('an error and a close together schedule only one reconnect', async () => {
             let connects = 0;
             const transport = new AMQPServerTransport({ ...serverOptions, reconnectDelay: 1000 });
@@ -521,6 +768,33 @@ describe('client wire contract', () => {
     it('consumes only server notifications', async () => {
         const { client, channel } = await startClient();
         expect(channel.bindings.map((b) => b.pattern)).toEqual(['mcp.server-notification.#']);
+        await client.close();
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+        ['a response', { id: 0, result: { from: 'publisher' } }],
+        ['an error response', { id: 0, error: { code: 1, message: 'from publisher' } }],
+        ['a request', { id: 0, method: 'sampling/createMessage', params: {} }],
+        ['a request with a null id', { id: null, method: 'sampling/createMessage' }],
+        ['a result without an id', { result: {} }],
+        ['a notification with a result', { method: 'notifications/message', result: {} }],
+    ])('§4 drops and reports %s from the server-notification namespace', async (_label, body) => {
+        const { client, channel } = await startClient();
+        const onmessage = jest.fn();
+        const onerror = jest.fn();
+        client.onmessage = onmessage;
+        client.onerror = onerror;
+        const notifications = channel.bindings[0]!.queue;
+
+        channel.deliver(notifications, { jsonrpc: '2.0', ...body });
+        expect(onmessage).not.toHaveBeenCalled();
+        expect(onerror).toHaveBeenCalledTimes(1);
+        expect(onerror.mock.calls[0]![0].message).toMatch(/not a notification/);
+        expect(channel.acked).toHaveLength(1);
+
+        const genuine = { jsonrpc: '2.0', method: 'notifications/tools/list_changed' };
+        channel.deliver(notifications, genuine);
+        expect(onmessage).toHaveBeenCalledWith(genuine);
         await client.close();
     });
 

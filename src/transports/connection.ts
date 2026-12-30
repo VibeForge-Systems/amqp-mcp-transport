@@ -1,0 +1,71 @@
+/**
+ * Opening the broker connection, shared by both transports.  Internal: the
+ * package index does not export this module.
+ *
+ * Every error that leaves here is safe to log and to serve from a status
+ * endpoint: none carries the broker URL, its user name or its password.
+ */
+
+import type { AMQPConnection } from "./amqp-server-transport.js";
+import { brokerUrlProblem, mayMisreadCredentials, redactAmqpUrl } from "./broker-url.js";
+
+/** The socket options this package passes as `amqplib.connect()`'s second argument. */
+export interface AmqpSocketOptions {
+    /** Milliseconds without socket activity before opening the connection is given up. */
+    timeout?: number;
+}
+
+export type AmqpConnectFn = (url: string, socketOptions?: AmqpSocketOptions) => Promise<AMQPConnection>;
+
+export const DEFAULT_CONNECT_TIMEOUT = 30_000;
+
+/** An `Error` for `error` whose text carries neither the broker URL nor its credentials. */
+export function safeError(error: unknown, amqpUrl: string): Error {
+    const resolved = error instanceof Error ? error : new Error(String(error));
+    const message = redactAmqpUrl(resolved.message, amqpUrl);
+    // Node's ERR_INVALID_URL keeps the whole URL in `input`, which a logger may print.
+    if (message === resolved.message && !('input' in resolved)) {
+        return resolved;
+    }
+    return withCode(new Error(message), resolved);
+}
+
+function withCode(error: Error, source: unknown): Error {
+    const code: unknown = (source as { code?: unknown } | null)?.code;
+    return typeof code === 'string' || typeof code === 'number' ? Object.assign(error, { code }) : error;
+}
+
+export async function openConnection(
+    amqpUrl: string,
+    connectTimeout: number | undefined,
+    connectFn: AmqpConnectFn | undefined,
+): Promise<AMQPConnection> {
+    const problem = brokerUrlProblem(amqpUrl);
+    if (problem) {
+        throw new Error(problem);
+    }
+    const connect = connectFn ?? await loadConnectFn();
+    try {
+        return await connect(amqpUrl, { timeout: connectTimeout ?? DEFAULT_CONNECT_TIMEOUT });
+    } catch (error) {
+        if (mayMisreadCredentials(amqpUrl)) {
+            throw withCode(
+                new Error(
+                    "Could not connect to the AMQP broker. The AMQP URL has an '@' after its host: percent-encode " +
+                    'reserved characters in the user name and password.',
+                ),
+                error,
+            );
+        }
+        throw safeError(error, amqpUrl);
+    }
+}
+
+async function loadConnectFn(): Promise<AmqpConnectFn> {
+    try {
+        const amqp = await import('amqplib');
+        return async (url, socketOptions) => (await amqp.connect(url, socketOptions)) as unknown as AMQPConnection;
+    } catch {
+        throw new Error('amqplib package not found. Please install with: npm install amqplib');
+    }
+}

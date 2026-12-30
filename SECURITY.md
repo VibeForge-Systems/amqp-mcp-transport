@@ -59,8 +59,15 @@ security is mostly broker security.
   notification if other clients on that exchange must not see it.
 - **One server per exchange.** A second server bound to the same exchange receives every request
   too. Anyone who can bind a queue there can stand up such a server.
+- **Server notifications are not authenticated.** A client accepts only notifications from the
+  notification namespace, never a request or a response, but it cannot tell who sent one.
 - **Message size is bounded.** Each side drops inbound messages over `maxMessageSize`, 1 MiB by
   default. The broker's own limits apply first.
+- **Requests in progress are bounded.** The server answers requests over `maxInFlightRequests`, 100
+  by default, with a busy error. The limit is shared by all clients: one that fills it keeps the
+  others out. A cancelled tool that ignores its abort signal no longer counts.
+- **The broker URL is not reported.** Errors, `getStatus()` and log lines do not contain it or its
+  credentials. `redactAmqpUrl` does the same for your own log lines.
 
 The design for 2.0.0 adds a principal model, in which the broker-validated `user_id` becomes each
 request's `authInfo`. [docs/BINDING.md](docs/BINDING.md) §9 specifies it. It is not in 1.x.

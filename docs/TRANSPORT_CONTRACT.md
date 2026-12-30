@@ -51,8 +51,11 @@ namespaces internal request ids. It is never negotiated, and it never appears on
 ## 2. Per-request correlation
 
 - **Every request MUST carry `replyTo` and `correlationId` message properties.** The response
-  is sent to `replyTo` with the same `correlationId` and the client's own JSON-RPC id. A request
-  without both properties is delivered to the server, but no response can be routed for it.
+  is sent to `replyTo` with the same `correlationId` and the client's own JSON-RPC id. The server
+  refuses a request without both properties (from 1.6.0): it is dropped as §6 describes and does
+  not run.
+- **A request's id is a finite number or a string of at most 256 characters** (from 1.6.0). The
+  server refuses any other id.
 - **The server never keys response routing by the client-chosen JSON-RPC id.** Every client
   numbers its requests from the same starting point, so two concurrent clients routinely send
   `id: 1`.
@@ -69,7 +72,8 @@ namespaces internal request ids. It is never negotiated, and it never appears on
     and not yet had answered, even past `responseTimeout`.
   - The server matches the header, as an exact string, against the requests it has in flight,
     and hands the SDK the cancellation with `params.requestId` set to that request's internal id,
-    so the SDK aborts that handler's signal. When the cancellation and the request both carry
+    so the SDK aborts that handler's signal. It releases the request's routing entry, since the
+    SDK sends no response for a cancelled request. When the cancellation and the request both carry
     `user_id`, they must be equal.
   - A cancellation without the header, or naming no request in flight, is acked and dropped.
     MCP lets a receiver ignore a cancellation, and a raw `params.requestId` never identifies a
@@ -109,6 +113,14 @@ routing entry.
 Clients bind only `mcp.server-notification.#`, so they never receive other clients'
 notifications.
 
+**A client accepts only notifications from that namespace** (from 1.6.0): a message with a string
+`method` and without `id`, `result` or `error`. It drops anything else and reports it through
+`onerror`. Server notifications are not authenticated in 1.x. A client cannot tell the server's
+from one that another publisher with write permission on the exchange sent.
+
+**While the server is not connected, a notification is dropped** (from 1.6.0): `send()` resolves
+and publishes nothing. A response sent while not connected still rejects.
+
 ## 5. No server-initiated requests
 
 Servers do not send JSON-RPC requests over this transport. Sampling and elicitation are
@@ -123,7 +135,22 @@ therefore unavailable.
 
 - **Dropped messages.** A message over `maxMessageSize` (default 1 MiB), one that is not JSON,
   and one that fails JSON-RPC validation is dropped, with no dead-letter exchange. The server
-  nacks it without requeue. The client acks it and discards it. Both report it through `onerror`.
+  nacks it without requeue. The client acks it and discards it. Both report it through `onerror`,
+  in text that does not quote the message. It does not change the connection's reported state.
+  - The server accepts only valid JSON-RPC requests and notifications (from 1.6.0). It drops
+    responses, since it never sends a request (§5), and requests that §2 refuses.
+- **Requests in progress** (from 1.6.0). The server works on at most `maxInFlightRequests` requests
+  at once (default 100). It answers a request over the limit at once, at its `replyTo`, with a
+  JSON-RPC error for the request's own id, and does not run it:
+  - `code` is `-32010`;
+  - `data` is `{ reason: "server-busy" }`.
+
+  A request is in progress until it is answered or cancelled, until its response fails to be sent,
+  or until `messageTTL` has passed. `maxRoutes` (default 10,000) caps the stored routing entries in
+  the same way, whatever `maxInFlightRequests` allows.
+- **Acknowledgement.** The server acks a request when it hands it to the SDK, before its handler
+  finishes. A request whose server dies is therefore not redelivered, and `prefetchCount` does not
+  limit how many requests run at once.
 - **Unroutable requests.** The client publishes every request `mandatory: true`. When no queue
   is bound for a request's routing key, because no server is running or a custom strategy left
   the namespace, the broker returns it (`basic.return`, 312 `NO_ROUTE`). The client then fails

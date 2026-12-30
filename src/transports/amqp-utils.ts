@@ -7,7 +7,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { brokerUrlProblem, INVALID_CONNECT_TIMEOUT, isValidConnectTimeout } from "./broker-url.js";
 import type { JSONRPCMessage, RoutingKeyStrategy, RoutingMessageType, TransportLogger } from "./types.js";
+
+export { redactAmqpUrl } from "./broker-url.js";
 
 // ─── JSON-RPC type guards ───────────────────────────────────────────────────
 
@@ -44,7 +47,8 @@ export function detectMessageType(message: JSONRPCMessage): 'request' | 'respons
         return 'notification';
     }
 
-    throw new Error(`Cannot determine message type: ${JSON.stringify(message)}`);
+    // Not quoted: the text reaches logs, and a message can carry tool arguments or results.
+    throw new Error('Cannot determine message type: not a JSON-RPC request, response or notification');
 }
 
 // ─── Message validation ─────────────────────────────────────────────────────
@@ -59,7 +63,8 @@ export function validateJSONRPC(obj: unknown): JSONRPCMessage {
     }
     const rec = obj as Record<string, unknown>;
     if (rec.jsonrpc !== '2.0') {
-        throw new Error(`Invalid or missing jsonrpc field: expected "2.0", got ${JSON.stringify(rec.jsonrpc)}`);
+        // The value is the sender's, of any size, so it is not quoted.
+        throw new Error('Invalid or missing jsonrpc field: expected "2.0"');
     }
     // A valid JSON-RPC message must have either `method` (request/notification) or `id` + (`result`|`error`) (response)
     const hasMethod = typeof rec.method === 'string';
@@ -97,22 +102,22 @@ export interface ParseResult {
 }
 
 /**
- * Safely parse a raw buffer/string into a validated JSON-RPC message.
+ * Safely parse a raw buffer/string into a validated JSON-RPC message.  No error
+ * it returns quotes the content, as `JSON.parse`'s own would.
  */
 export function parseMessage(content: Buffer | string): ParseResult {
     try {
-        const raw = content.toString();
-        const parsed: unknown = JSON.parse(raw);
+        const parsed: unknown = JSON.parse(content.toString());
         const message = validateJSONRPC(parsed);
         return { success: true, message, error: null };
     } catch (err) {
-        return { success: false, message: null, error: err as Error };
+        const error = err instanceof SyntaxError ? new Error('Message is not valid JSON') : err as Error;
+        return { success: false, message: null, error };
     }
 }
 
 // ─── Routing keys ───────────────────────────────────────────────────────────
 
-/** Binding patterns for each routing namespace. */
 /**
  * The header that says which request a `notifications/cancelled` cancels. On the 1.x wire it
  * holds the cancelled request's `correlationId`, which every 1.x request carries and which is
@@ -121,6 +126,7 @@ export function parseMessage(content: Buffer | string): ParseResult {
  */
 export const CANCELLED_REQUEST_HEADER = 'mcp-request-message-id';
 
+/** Binding patterns for each routing namespace. */
 export const ROUTING_PATTERNS = {
     request: 'mcp.request.#',
     clientNotification: 'mcp.client-notification.#',
@@ -131,6 +137,12 @@ export const ROUTING_PATTERNS = {
 export function routingExchangeName(exchangeName: string): string {
     return `${exchangeName}.mcp.routing`;
 }
+
+/**
+ * JSON-RPC error code of the server transport's answer to a request it has no room for.  The
+ * error's `data.reason` is `'server-busy'`.  The request did not run, so it is safe to retry.
+ */
+export const SERVER_BUSY_ERROR_CODE = -32010;
 
 export function normalizeMethodForRouting(method: string): string {
     return method.replace(/\//g, '.');
@@ -197,6 +209,10 @@ export function createDefaultLogger(scope: string): TransportLogger {
 
 // ─── Configuration validation ───────────────────────────────────────────────
 
+function isPositiveInteger(value: number): boolean {
+    return Number.isInteger(value) && value >= 1;
+}
+
 /**
  * Validate an AMQP configuration object.  Returns an array of human-readable
  * error strings (empty when valid).
@@ -208,17 +224,15 @@ export function validateAmqpConfig(config: {
     reconnectDelay?: number | undefined;
     maxReconnectAttempts?: number | undefined;
     prefetchCount?: number | undefined;
+    connectTimeout?: number | undefined;
+    maxInFlightRequests?: number | undefined;
+    maxRoutes?: number | undefined;
 }): string[] {
     const errors: string[] = [];
 
-    // Validate AMQP URL scheme
-    try {
-        const url = new URL(config.amqpUrl);
-        if (!['amqp:', 'amqps:'].includes(url.protocol)) {
-            errors.push(`Invalid AMQP URL scheme: ${url.protocol} (expected amqp:// or amqps://)`);
-        }
-    } catch {
-        errors.push(`Invalid AMQP URL: ${config.amqpUrl}`);
+    const urlProblem = brokerUrlProblem(config.amqpUrl);
+    if (urlProblem) {
+        errors.push(urlProblem);
     }
 
     if (!config.queuePrefix || config.queuePrefix.trim() === '') {
@@ -239,6 +253,18 @@ export function validateAmqpConfig(config: {
 
     if (config.prefetchCount !== undefined && config.prefetchCount < 1) {
         errors.push('Prefetch count must be at least 1');
+    }
+
+    if (!isValidConnectTimeout(config.connectTimeout)) {
+        errors.push(INVALID_CONNECT_TIMEOUT);
+    }
+
+    if (config.maxInFlightRequests !== undefined && !isPositiveInteger(config.maxInFlightRequests)) {
+        errors.push('Max in-flight requests must be an integer of at least 1');
+    }
+
+    if (config.maxRoutes !== undefined && !isPositiveInteger(config.maxRoutes)) {
+        errors.push('Max routes must be an integer of at least 1');
     }
 
     return errors;

@@ -11,6 +11,48 @@ from 1.3.0 on, breaking changes wait for a major version.
 
 ## [Unreleased]
 
+These changes need **1.6.0**: they add options and an error code, and they change defaults. Both
+sides stay wire-compatible with 1.5.0, in either direction, and nothing exported is removed or
+renamed.
+
+**Defaults that change**
+- The server works on at most 100 requests at once and answers more with a busy error. It had no
+  limit. Raise `maxInFlightRequests` if your server normally has more in progress.
+- Opening a connection gives up after 30 seconds without an answer from the broker. It waited as
+  long as the operating system did. `connectTimeout: 0` restores that.
+
+### Added
+
+- **`maxInFlightRequests`** (default 100) and **`maxRoutes`** (default 10,000) on the server
+  transport and in `AmqpRuntimeConfig`. A request over either limit gets JSON-RPC error `-32010`
+  (`SERVER_BUSY_ERROR_CODE`, `data.reason: "server-busy"`) and does not run. TRANSPORT_CONTRACT §6.
+- **`connectTimeout`** on both transports and in `AmqpRuntimeConfig`.
+- **`redactAmqpUrl(text, knownUrl?)`**, which removes the credentials of AMQP URLs from a text.
+
+### Changed
+
+- **The server refuses messages it could not answer.** A request without both `replyTo` and
+  `correlationId`, one whose id is not a finite number or a string of at most 256 characters, a
+  JSON-RPC response, and anything else that is not a valid request or notification is dropped
+  without requeue and reported through `onerror`. It no longer reaches the SDK. The SDK client
+  never sends such messages. TRANSPORT_CONTRACT §2 and §6.
+- **The client accepts only notifications from the server-notification namespace.** It drops
+  requests and responses published there and reports them through `onerror`. TRANSPORT_CONTRACT §4.
+- **A server notification sent while not connected is dropped** and `send()` resolves, on the
+  transport and on a recovering `AmqpServerRuntime`. The SDK's `sendToolListChanged()` and its
+  siblings do not await that promise. A response still rejects.
+
+### Fixed
+
+- **Routing entries are released** when a request is cancelled, when its response cannot be sent,
+  and when the transport closes for good.
+- **A refused message no longer appears as the connection's error** in `getStatus()`, and no error
+  text quotes a received message.
+- **No error, status field or log line contains the broker URL's credentials,** including when the
+  URL is invalid or a reserved character in its password is not percent-encoded.
+- **The documentation no longer presents `prefetchCount` as a limit on work.** The server
+  acknowledges a request before its handler finishes, which is unchanged.
+
 ## [1.5.0] - 2026-12-07
 
 Two fixes. Cancellation now reaches the server: a 1.5.0 client and a 1.5.0 server are needed for

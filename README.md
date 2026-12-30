@@ -303,7 +303,8 @@ Discovery's registry of signed plugins.
 
 ```bash
 npm install
-npm test             # Jest; the tests inject a fake connection, so no broker is needed
+npm test             # Jest with a fake connection, so no broker is needed
+npm run test:integration  # needs RabbitMQ 4.x: .vibeforge/rabbitmq.sh up
 npm run lint
 npm run typecheck
 npm run build        # dist/
