@@ -29,8 +29,9 @@ The SDK calls `transport.start()`, so broker errors surface from `client.connect
 | `ACCESS_REFUSED` (403) | Wrong username or password. RabbitMQ's `guest` user can only connect from localhost. |
 | `NOT_ALLOWED` (530) on vhost | The virtual host in the URL path does not exist, or the user has no permissions on it. |
 | `PRECONDITION_FAILED` (406) on the exchange | Something else declared `mcp.examples.mcp.routing` with a different type or durability. Delete it, or pick another `exchangeName`. |
-| TLS errors such as `self-signed certificate` | The broker's certificate does not chain to a trusted CA. Set `NODE_EXTRA_CA_CERTS`. A TLS handshake against a plain `amqp` port fails too. |
-| `Invalid AMQP server transport configuration` | Thrown by the server constructor: a URL scheme other than `amqp:` or `amqps:`, `reconnectDelay` under 1000, `maxReconnectAttempts` or `prefetchCount` under 1, or an unusable `maxInFlightRequests`, `maxRoutes` or `connectTimeout`. Under `AmqpServerRuntime` it arrives in `start()`'s `result.error` instead, and recovery retries it forever. |
+| `Exchange '…' does not exist, …` | A client's account may not declare the exchange, and no server has yet. Start the server first. |
+| TLS errors such as `self-signed certificate` | The broker's certificate does not chain to a trusted CA. Pass the CA in `socketOptions.ca`. `certificate required` means the broker wants a client certificate: `socketOptions.cert` and `key`. A TLS handshake against a plain `amqp` port fails too. |
+| `Invalid AMQP server transport configuration` | Thrown by the server constructor: a URL scheme other than `amqp:` or `amqps:`, `reconnectDelay` under 1000, `maxReconnectAttempts` or `prefetchCount` under 1, or an unusable `maxInFlightRequests`, `maxRoutes`, `allowedReplyQueues`, `bindingCheckInterval` or `connectTimeout`. Under `AmqpServerRuntime` it arrives in `start()`'s `result.error` instead, and recovery retries it forever. |
 
 ## Calls fail at once with `No MCP server is bound to exchange '…'`
 
@@ -62,7 +63,9 @@ reached a server, but no response came back:
    both sides, the SDK's cancellation aborts the tool's `extra.signal`; a tool that ignores it
    still runs to completion.
 3. **The server refused the request** because it was not valid JSON-RPC or lacked `replyTo` or
-   `correlationId`. Its `onerror` says so. The SDK client never sends one.
+   `correlationId`, or because its `replyTo` is not an allowed reply queue. Its `onerror` says so.
+   This package's client never sends one. For a client of your own that uses a named reply queue,
+   add the name to the server's `allowedReplyQueues`.
 4. **The response was dropped.** A response over the client's `maxMessageSize` is discarded. See
    below.
 
@@ -76,7 +79,7 @@ applies to every request on the transport, so set it above your longest per-call
 
 Two servers are bound to the same exchange. A topic exchange copies each request to every bound
 queue, so both servers run it. The client takes the first response and reports the second
-through `onerror` as `Received a response for an unknown message ID`. Give each server its own
+through `onerror` as `Dropped a message from the reply queue that answers no request in progress`. Give each server its own
 `exchangeName`.
 
 ## `getServerCapabilities()` returns `undefined`
@@ -117,6 +120,20 @@ runtime's next retry.
 The broker cancelled the transport's consumer, usually because its queue was deleted. The
 transport treats this as a connection failure and reconnects. Requests in flight are not
 answered.
+
+## `The server is no longer bound to exchange '…'`
+
+The exchange was deleted, or the server's bindings were removed, while the server was connected. The
+transport treats this as a connection failure: it reconnects, declares the exchange and binds
+again. Find out what deletes the exchange. If the exchange had topic permissions, RabbitMQ deleted
+them with it, so set them again. Clients that were connected must reconnect to receive server
+notifications again; their requests work without that.
+
+## `Binding check disabled: this account may not publish …`
+
+The server's account has topic permissions that do not allow `mcp.request.binding-check`. The server
+works, but cannot notice a deleted exchange. Allow that key, or set `bindingCheckInterval: 0` to
+stop the warning.
 
 ## A client receives notifications it did not cause
 

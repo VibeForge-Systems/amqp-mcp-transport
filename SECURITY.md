@@ -43,14 +43,38 @@ security is mostly broker security.
   bound to it. A principal that can bind a queue to that exchange can read every request, and
   every server notification. Give each server and client its own broker user, and restrict
   what each may configure, write and read with RabbitMQ's per-vhost permissions.
-- **Know what the permissions allow.** Both sides declare the routing exchange, so each needs
-  configure permission on it, which in RabbitMQ also allows deleting it. Write permission on the
-  exchange lets a client publish under `mcp.server-notification.` and impersonate the server to
-  every other client. RabbitMQ topic permissions can stop that: restrict a client's write
-  routing keys to `^mcp\.(request|client-notification)\.`. Responses travel through the
-  default exchange to each client's reply queue.
+- **Give each account only what it needs.** With `exchangeName: "mcp.examples"` and
+  `queuePrefix: "mcp.example"`, on the vhost:
+
+  | | configure | write | read |
+  | --- | --- | --- | --- |
+  | Client | `^amq\.gen-.*$` | `^(amq\.gen-.*\|mcp\.examples\.mcp\.routing)$` | `^(amq\.gen-.*\|mcp\.examples\.mcp\.routing)$` |
+  | Server | `^(mcp\.example\.requests\..*\|mcp\.examples\.mcp\.routing)$` | the same, and `amq\.default` | the same as configure |
+
+  and, as topic permissions of the client on the exchange `mcp.examples.mcp.routing`:
+
+  | | write | read |
+  | --- | --- | --- |
+  | Client | `^mcp\.(request\|client-notification)\.` | `^mcp\.server-notification\.` |
+
+  Such a client cannot delete the exchange, read other clients' requests, publish as the server, or
+  write to a queue directly. Without the topic permissions it can do the second and third. In
+  the tables, `\|` is a plain `|`.
+- **Topic permissions belong to the exchange.** RabbitMQ accepts them only for an exchange that
+  exists, and deletes them with it. An exchange that is declared again starts with no topic
+  limits. So start the server or declare the exchange first, and set them again after a deletion.
+- **The server answers only on reply queues.** It refuses a request whose `replyTo` is not a
+  broker-generated queue name or the broker's direct reply-to, because the server's account may
+  write where the client's may not. Each name you add to `allowedReplyQueues` is a queue any client
+  can have the server write to.
+- **Clients are not isolated from each other inside the server.** All of them share one endpoint.
+  Responses go only to the client that asked, but notifications go to every client, and tools do
+  not learn which client called. A cancellation must name the request's `correlationId`, and carry
+  the same `user_id` if the request had one. This package's client sends no `user_id`.
 - **Use TLS beyond a trusted network.** `amqp://` sends credentials and messages in clear text.
-  Use `amqps://`. The transport verifies the broker's certificate against Node's CA bundle.
+  Use `amqps://`. The transport verifies the broker's certificate against Node's CA bundle, or
+  against the CA in `socketOptions.ca`, which also takes a client certificate. Do not set
+  `rejectUnauthorized: false` there.
 - **The bundled credentials are placeholders.** `docker-compose.yml` publishes ports 5672 and
   15672 on every host interface with the login `admin` / `admin123`. Change both before the broker
   is reachable from a network you do not control.
@@ -66,8 +90,10 @@ security is mostly broker security.
 - **Requests in progress are bounded.** The server answers requests over `maxInFlightRequests`, 100
   by default, with a busy error. The limit is shared by all clients: one that fills it keeps the
   others out. A cancelled tool that ignores its abort signal no longer counts.
-- **The broker URL is not reported.** Errors, `getStatus()` and log lines do not contain it or its
-  credentials. `redactAmqpUrl` does the same for your own log lines.
+- **The broker URL is not reported.** Errors, `getStatus()` and log lines never contain it or its
+  password. A refusal by the broker is passed on as it is, and can name the user, as in `access to
+  … refused for user '…'`. `redactAmqpUrl` removes the user name and password of URLs from your own
+  log lines.
 
 The design for 2.0.0 adds a principal model, in which the broker-validated `user_id` becomes each
 request's `authInfo`. [docs/BINDING.md](docs/BINDING.md) §9 specifies it. It is not in 1.x.

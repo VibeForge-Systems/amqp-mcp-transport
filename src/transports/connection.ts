@@ -3,23 +3,19 @@
  * package index does not export this module.
  *
  * Every error that leaves here is safe to log and to serve from a status
- * endpoint: none carries the broker URL, its user name or its password.
+ * endpoint: none carries the broker URL or its password. The broker's own
+ * refusals are passed on as they are, and those can name the user.
  */
 
 import type { AMQPConnection } from "./amqp-server-transport.js";
+import type { AmqpSocketOptions } from "./types.js";
 import { brokerUrlProblem, mayMisreadCredentials, redactAmqpUrl } from "./broker-url.js";
-
-/** The socket options this package passes as `amqplib.connect()`'s second argument. */
-export interface AmqpSocketOptions {
-    /** Milliseconds without socket activity before opening the connection is given up. */
-    timeout?: number;
-}
 
 export type AmqpConnectFn = (url: string, socketOptions?: AmqpSocketOptions) => Promise<AMQPConnection>;
 
 export const DEFAULT_CONNECT_TIMEOUT = 30_000;
 
-/** An `Error` for `error` whose text carries neither the broker URL nor its credentials. */
+/** An `Error` for `error` whose text carries neither the broker URL nor its password.  A refusal by the broker can name the user. */
 export function safeError(error: unknown, amqpUrl: string): Error {
     const resolved = error instanceof Error ? error : new Error(String(error));
     const message = redactAmqpUrl(resolved.message, amqpUrl);
@@ -36,17 +32,20 @@ function withCode(error: Error, source: unknown): Error {
 }
 
 export async function openConnection(
-    amqpUrl: string,
-    connectTimeout: number | undefined,
+    options: { amqpUrl: string; connectTimeout?: number | undefined; socketOptions?: AmqpSocketOptions | undefined },
     connectFn: AmqpConnectFn | undefined,
 ): Promise<AMQPConnection> {
+    const { amqpUrl, connectTimeout, socketOptions } = options;
     const problem = brokerUrlProblem(amqpUrl);
     if (problem) {
         throw new Error(problem);
     }
     const connect = connectFn ?? await loadConnectFn();
     try {
-        return await connect(amqpUrl, { timeout: connectTimeout ?? DEFAULT_CONNECT_TIMEOUT });
+        return await connect(amqpUrl, {
+            ...socketOptions,
+            timeout: connectTimeout ?? socketOptions?.timeout ?? DEFAULT_CONNECT_TIMEOUT,
+        });
     } catch (error) {
         if (mayMisreadCredentials(amqpUrl)) {
             throw withCode(
@@ -64,7 +63,7 @@ export async function openConnection(
 async function loadConnectFn(): Promise<AmqpConnectFn> {
     try {
         const amqp = await import('amqplib');
-        return async (url, socketOptions) => (await amqp.connect(url, socketOptions)) as unknown as AMQPConnection;
+        return async (url, socketOptions) => (await amqp.connect(url, socketOptions as Parameters<typeof amqp.connect>[1])) as unknown as AMQPConnection;
     } catch {
         throw new Error('amqplib package not found. Please install with: npm install amqplib');
     }

@@ -122,6 +122,20 @@ describe('connectTimeout', () => {
         await transport.close();
     });
 
+    it.each([
+        ['client', AMQPClientTransport],
+        ['server', AMQPServerTransport],
+    ])('the %s passes socketOptions on, and connectTimeout wins over their timeout', async (_label, Transport) => {
+        const socketOptions = { ca: 'ca-pem', cert: 'cert-pem', key: 'key-pem', servername: 'broker', timeout: 5 };
+        for (const [connectTimeout, timeout] of [[undefined, 5], [7, 7]] as const) {
+            const transport = new Transport({ ...names, amqpUrl: 'amqps://h', socketOptions, connectTimeout });
+            const connect = jest.fn(async () => { throw new Error('no'); });
+            transport._connectFn = connect;
+            await expect(transport.start()).rejects.toThrow('no');
+            expect(connect).toHaveBeenCalledWith('amqps://h', { ...socketOptions, timeout });
+        }
+    });
+
     it('defaults to 30 seconds, and the client rejects an unusable value', async () => {
         const client = new AMQPClientTransport({ ...names, amqpUrl: 'amqp://h' });
         const connect = jest.fn(async () => { throw new Error('no'); });

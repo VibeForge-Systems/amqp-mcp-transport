@@ -7,6 +7,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { MIN_BINDING_CHECK_INTERVAL } from "./binding-check.js";
+import { allowedReplyQueuesProblem } from "./reply-queue.js";
 import { brokerUrlProblem, INVALID_CONNECT_TIMEOUT, isValidConnectTimeout } from "./broker-url.js";
 import type { JSONRPCMessage, RoutingKeyStrategy, RoutingMessageType, TransportLogger } from "./types.js";
 
@@ -227,6 +229,8 @@ export function validateAmqpConfig(config: {
     connectTimeout?: number | undefined;
     maxInFlightRequests?: number | undefined;
     maxRoutes?: number | undefined;
+    allowedReplyQueues?: readonly string[] | undefined;
+    bindingCheckInterval?: number | undefined;
 }): string[] {
     const errors: string[] = [];
 
@@ -265,6 +269,17 @@ export function validateAmqpConfig(config: {
 
     if (config.maxRoutes !== undefined && !isPositiveInteger(config.maxRoutes)) {
         errors.push('Max routes must be an integer of at least 1');
+    }
+
+    const replyQueuesProblem = allowedReplyQueuesProblem(config.allowedReplyQueues);
+    if (replyQueuesProblem) {
+        errors.push(replyQueuesProblem);
+    }
+
+    const checkInterval = config.bindingCheckInterval;
+    if (checkInterval !== undefined && checkInterval !== 0
+        && !(isValidConnectTimeout(checkInterval) && checkInterval >= MIN_BINDING_CHECK_INTERVAL)) {
+        errors.push(`Binding check interval must be 0 (off) or an integer of at least ${MIN_BINDING_CHECK_INTERVAL} ms`);
     }
 
     return errors;

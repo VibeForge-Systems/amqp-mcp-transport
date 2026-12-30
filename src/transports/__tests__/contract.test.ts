@@ -15,7 +15,8 @@
 import { AMQPClientTransport } from "../amqp-client-transport";
 import { AMQPServerTransport } from "../amqp-server-transport";
 import { AmqpServerRuntime, type RuntimeManagedTransport } from "../amqp-server-runtime";
-import type { AmqpRuntimeConfig, AmqpTransportStatus, ConnectableServer, JSONRPCMessage, Transport } from "../types";
+import { getAmqpErrorKind } from "../errors";
+import type { AmqpRecoveryStatus, AmqpRuntimeConfig, AmqpTransportStatus, ConnectableServer, JSONRPCMessage, Transport } from "../types";
 
 // ─── Mock broker ────────────────────────────────────────────────────────────
 
@@ -29,6 +30,7 @@ function createMockChannel() {
         published: [] as Array<{ exchange: string; routingKey: string; content: Buffer; options: Record<string, unknown> }>,
         sentToQueue: [] as Array<{ queue: string; content: Buffer; options: Record<string, unknown> }>,
         assertedExchanges: [] as Array<{ exchange: string; type: string; options: Record<string, unknown> }>,
+        checkedExchanges: [] as string[],
         assertedQueues: [] as Array<{ queue: string; options: Record<string, unknown> }>,
         bindings: [] as Array<{ queue: string; exchange: string; pattern: string }>,
         acked: [] as unknown[],
@@ -39,6 +41,7 @@ function createMockChannel() {
         async assertExchange(exchange: string, type: string, options: Record<string, unknown>) {
             this.assertedExchanges.push({ exchange, type, options });
         },
+        async checkExchange(exchange: string) { this.checkedExchanges.push(exchange); },
         async assertQueue(queue: string, options: Record<string, unknown>) {
             const resolved = queue || `amq.gen-${++queueSeq}`;
             this.assertedQueues.push({ queue: resolved, options });
@@ -96,6 +99,8 @@ const serverOptions = {
     queueTTL: 120_000,
 };
 
+const clientBase = { amqpUrl: 'amqp://localhost', serverQueuePrefix: 'test.queue', exchangeName: 'test.exchange' };
+
 async function startServer(connectionOptions?: { emitCloseOnClose?: boolean }) {
     const channel = createMockChannel();
     const connection = createMockConnection(channel, connectionOptions);
@@ -144,8 +149,8 @@ describe('§2 per-request correlation', () => {
         const received: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { received.push(message); };
 
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c1', replyTo: 'q1' });
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c2', replyTo: 'q2' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c1', replyTo: 'amq.gen-q1' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c2', replyTo: 'amq.gen-q2' });
 
         expect(received).toHaveLength(2);
         const internalId1 = (received[0] as { id: string }).id;
@@ -159,10 +164,10 @@ describe('§2 per-request correlation', () => {
 
         expect(channel.sentToQueue).toHaveLength(2);
         const byQueue = new Map(channel.sentToQueue.map((s) => [s.queue, s]));
-        expect(byQueue.get('q1')?.options.correlationId).toBe('c1');
-        expect(byQueue.get('q2')?.options.correlationId).toBe('c2');
-        expect(bodyOf(byQueue.get('q1')!)).toMatchObject({ id: 1, result: { ok: 1 } });
-        expect(bodyOf(byQueue.get('q2')!)).toMatchObject({ id: 1, result: { ok: 2 } });
+        expect(byQueue.get('amq.gen-q1')?.options.correlationId).toBe('c1');
+        expect(byQueue.get('amq.gen-q2')?.options.correlationId).toBe('c2');
+        expect(bodyOf(byQueue.get('amq.gen-q1')!)).toMatchObject({ id: 1, result: { ok: 1 } });
+        expect(bodyOf(byQueue.get('amq.gen-q2')!)).toMatchObject({ id: 1, result: { ok: 2 } });
         await transport.close();
     });
 
@@ -170,7 +175,7 @@ describe('§2 per-request correlation', () => {
         const { transport, channel, queueName } = await startServer();
         let seen: JSONRPCMessage | undefined;
         transport.onmessage = (message) => { seen = message; };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 'abc', method: 'tools/list' }, { correlationId: 'c', replyTo: 'r' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 'abc', method: 'tools/list' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
         const internalId = (seen as { id: string }).id;
         await transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage, { relatedRequestId: internalId });
         await transport.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' } as JSONRPCMessage);
@@ -207,7 +212,7 @@ describe('§2 per-request correlation', () => {
         const { transport, channel, queueName } = await startServer();
         let seen: JSONRPCMessage | undefined;
         transport.onmessage = (message) => { seen = message; };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 9, method: 'tools/call' }, { correlationId: 'c9', replyTo: 'r9' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 9, method: 'tools/call' }, { correlationId: 'c9', replyTo: 'amq.gen-r9' });
         const internalId = (seen as { id: string }).id;
         await transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage, { relatedRequestId: internalId });
         await expect(transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage, { relatedRequestId: internalId }))
@@ -231,8 +236,8 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
         const { transport, channel, queueName } = await startServer();
         const received: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { received.push(message); };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA' });
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-B', replyTo: 'qB' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'amq.gen-qA' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-B', replyTo: 'amq.gen-qB' });
         const [internalA, internalB] = received.map((m) => (m as { id: string }).id);
 
         channel.deliver(queueName, cancel(0), keyed('corr-B'));
@@ -247,7 +252,7 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
         const { transport, channel, queueName } = await startServer();
         const received: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { received.push(message); };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'amq.gen-qA' });
         const internalA = (received[0] as { id: string }).id;
 
         channel.deliver(queueName, cancel(0));
@@ -270,12 +275,35 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
         const { transport, channel, queueName } = await startServer();
         const received: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { received.push(message); };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'qA', userId: 'alice' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'amq.gen-qA', userId: 'alice' });
 
         channel.deliver(queueName, cancel(0), keyed('corr-A', { userId: 'mallory' }));
         expect(received).toHaveLength(1);
         channel.deliver(queueName, cancel(0), keyed('corr-A', { userId: 'alice' }));
         expect(received).toHaveLength(2);
+        await transport.close();
+    });
+
+    it('a cancellation without user_id does not cancel a request that carried one', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const received: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { received.push(message); };
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'amq.gen-A', userId: 'alice' });
+        channel.deliver(queueName, cancel(0), keyed('corr-A'));
+        expect(received).toHaveLength(1);
+        await transport.close();
+    });
+
+    it('a request by another principal with the same correlationId does not hide the one to cancel', async () => {
+        const { transport, channel, queueName } = await startServer();
+        const received: JSONRPCMessage[] = [];
+        transport.onmessage = (message) => { received.push(message); };
+        for (const userId of ['mallory', 'alice']) {
+            channel.deliver(queueName, { jsonrpc: '2.0', id: 0, method: 'tools/call' }, { correlationId: 'corr-A', replyTo: 'amq.gen-A', userId });
+        }
+        channel.deliver(queueName, cancel(0), keyed('corr-A', { userId: 'alice' }));
+        const { requestId } = (received[2] as unknown as { params: { requestId: string } }).params;
+        expect(requestId).toBe((received[1] as { id: string }).id);
         await transport.close();
     });
 
@@ -294,8 +322,8 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
         await server.connect(transport as any);
 
         const call = { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'slow', arguments: {} } };
-        channel.deliver(queueName, call, { correlationId: 'corr-A', replyTo: 'qA' });
-        channel.deliver(queueName, call, { correlationId: 'corr-B', replyTo: 'qB' });
+        channel.deliver(queueName, call, { correlationId: 'corr-A', replyTo: 'amq.gen-qA' });
+        channel.deliver(queueName, call, { correlationId: 'corr-B', replyTo: 'amq.gen-qB' });
         await wait(20);
         expect(signals.size).toBe(2);
 
@@ -307,9 +335,67 @@ describe('§2 cancellation is matched by the request\'s correlationId', () => {
         release();
         await wait(20);
         // The SDK sends nothing for the aborted request; B is answered at its own reply queue.
-        expect(channel.sentToQueue.map((s) => s.queue)).toEqual(['qB']);
+        expect(channel.sentToQueue.map((s) => s.queue)).toEqual(['amq.gen-qB']);
         expect(bodyOf(channel.sentToQueue[0]!)).toMatchObject({ id: 0, result: { content: [{ text: 'done' }] } });
         await server.close();
+    });
+});
+
+describe('§2 the server answers only on a reply queue', () => {
+    async function startWith(allowedReplyQueues?: string[]) {
+        const channel = createMockChannel();
+        const transport = new AMQPServerTransport({ ...serverOptions, allowedReplyQueues });
+        transport._connectFn = async () => createMockConnection(channel) as any;
+        await transport.start();
+        const seen: string[] = [];
+        const errors: Error[] = [];
+        transport.onmessage = (message) => { seen.push((message as { id: string }).id); };
+        transport.onerror = (error) => { errors.push(error); };
+        const request = (replyTo: string) => channel.deliver(
+            `test.queue.requests.${transport.sessionId}`,
+            { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+            { correlationId: 'c', replyTo },
+        );
+        return { transport, channel, seen, errors, request };
+    }
+
+    it.each(['amq.gen-JzTY20BRgKO-HjmUJj0wLg', 'amq.rabbitmq.reply-to.g1h2AA5yZXBseUAyNzc'])('accepts %s', async (replyTo) => {
+        const { transport, channel, seen, request } = await startWith();
+        request(replyTo);
+        await transport.send({ jsonrpc: '2.0', id: seen[0]!, result: {} } as JSONRPCMessage);
+        expect(channel.sentToQueue[0]!.queue).toBe(replyTo);
+        await transport.close();
+    });
+
+    it.each(['orders', 'amq.gen', 'amq.topic', 'x.amq.gen-1', 'test.queue.replies.1'])('refuses %s, and publishes nothing', async (replyTo) => {
+        const { transport, channel, seen, errors, request } = await startWith();
+        request(replyTo);
+        expect(seen).toEqual([]);
+        expect(errors[0]!.message).toMatch(/not an allowed reply queue/);
+        expect(channel.nacked).toHaveLength(1);
+        expect([...channel.sentToQueue, ...channel.published]).toHaveLength(0);
+        await transport.close();
+    });
+
+    it('allowedReplyQueues adds exact names and prefixes', async () => {
+        const { transport, seen, request } = await startWith(['replies', 'app.replies.*']);
+        for (const name of ['replies', 'app.replies.7', 'amq.gen-1', 'replies.7', 'app.replies']) request(name);
+        expect(seen).toHaveLength(3);
+        await transport.close();
+    });
+
+    it('no option allows a queue a server consumes from', async () => {
+        const { transport, seen, request } = await startWith(['*', 'test.queue.requests.*']);
+        request(`test.queue.requests.${transport.sessionId}`);
+        request('test.queue.requests.another-instance');
+        expect(seen).toEqual([]);
+        request('anything-else');
+        expect(seen).toHaveLength(1);
+        await transport.close();
+    });
+
+    it.each([[['']], [['a*b']], ['name'], [[5]]])('rejects allowedReplyQueues: %j', (value) => {
+        expect(() => new AMQPServerTransport({ ...serverOptions, allowedReplyQueues: value as any })).toThrow(/reply queues/);
     });
 });
 
@@ -489,6 +575,144 @@ describe('§6 requests in progress are limited', () => {
     });
 });
 
+describe('§6 the server checks that its queue is still bound', () => {
+    beforeEach(() => { jest.useFakeTimers(); });
+    afterEach(() => { jest.useRealTimers(); });
+
+    async function startChecked(options: { bindingCheckInterval?: number } = {}) {
+        const main = createMockChannel();
+        const checks = createMockChannel();
+        const connection = createMockConnection(main);
+        const channels = [main, checks];
+        connection.createChannel = async () => channels.shift() ?? createMockChannel();
+        const warnings: string[] = [];
+        const transport = new AMQPServerTransport({
+            ...serverOptions, ...options, logger: { ...silentLogger(), warn: (message: string) => { warnings.push(message); } },
+        });
+        transport._connectFn = async () => connection as any;
+        const errors: Error[] = [];
+        const seen: JSONRPCMessage[] = [];
+        transport.onerror = (error) => { errors.push(error); };
+        transport.onmessage = (message) => { seen.push(message); };
+        await transport.start();
+        const queue = `test.queue.requests.${transport.sessionId}`;
+        // What the broker does with a check while the binding is there.
+        const loopBack = (index = -1) => {
+            const check = checks.published.at(index)!;
+            main.deliver(queue, check.content, check.options);
+        };
+        return { transport, main, checks, connection, warnings, errors, seen, queue, loopBack };
+    }
+
+    it('publishes one small mandatory message per interval, which reaches only the server transport', async () => {
+        const { transport, main, checks, errors, seen, loopBack } = await startChecked();
+        for (let i = 1; i <= 5; i++) {
+            await jest.advanceTimersByTimeAsync(30_000);
+            expect(checks.published).toHaveLength(i);
+            loopBack();
+        }
+        expect(checks.published[0]).toMatchObject({
+            exchange: 'test.exchange.mcp.routing',
+            routingKey: 'mcp.request.binding-check',
+            options: { mandatory: true, persistent: false },
+        });
+        // A notification that means nothing, to any other server that might receive it.
+        expect(bodyOf(checks.published[0]!)).toEqual({ jsonrpc: '2.0', method: 'notifications/binding-check' });
+        expect(JSON.stringify(checks.published)).not.toContain(transport.sessionId);
+        expect(checks.assertedQueues).toHaveLength(0);
+        expect([...seen, ...errors, ...main.published, ...main.nacked]).toEqual([]);
+        expect(main.acked).toHaveLength(5);
+        expect(transport.getStatus().connected).toBe(true);
+        await transport.close();
+    });
+
+    it('a returned check is a connection failure, and the server binds again', async () => {
+        const { transport, checks, errors } = await startChecked();
+        await jest.advanceTimersByTimeAsync(30_000);
+        checks.emit('return', { properties: checks.published[0]!.options });
+        expect(transport.getStatus()).toMatchObject({ connected: false, error: expect.stringMatching(/no longer bound/) });
+        expect(errors.map(getAmqpErrorKind)).toEqual(['connection']);
+        await jest.advanceTimersByTimeAsync(5_000);
+        expect(transport.getStatus()).toMatchObject({ connected: true, error: undefined });
+        await transport.close();
+    });
+
+    it('a missing exchange is a connection failure', async () => {
+        const { transport, checks } = await startChecked();
+        await jest.advanceTimersByTimeAsync(30_000);
+        checks.emit('error', Object.assign(new Error('Channel closed by server: 404 (NOT-FOUND)'), { code: 404 }));
+        expect(transport.getStatus().connected).toBe(false);
+        await transport.close();
+    });
+
+    it('a check that neither returns nor arrives counts only the second time in a row', async () => {
+        const { transport } = await startChecked();
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(transport.getStatus().connected).toBe(true);
+        await jest.advanceTimersByTimeAsync(30_000);
+        expect(transport.getStatus().connected).toBe(false);
+        await transport.close();
+    });
+
+    it('other deliveries show the binding works while a check waits behind them, and a late check is still recognised', async () => {
+        const { transport, main, queue, seen, loopBack } = await startChecked();
+        for (let i = 0; i < 6; i++) {
+            await jest.advanceTimersByTimeAsync(30_000);
+            main.deliver(queue, { jsonrpc: '2.0', method: 'notifications/initialized' });
+        }
+        expect(transport.getStatus().connected).toBe(true);
+        loopBack(0);
+        loopBack(4);
+        expect(seen).toHaveLength(6);
+        await transport.close();
+    });
+
+    it('does not judge while the broker has blocked the connection', async () => {
+        const { transport, checks, connection } = await startChecked();
+        await jest.advanceTimersByTimeAsync(30_000);
+        connection.emit('blocked', 'low on memory');
+        await jest.advanceTimersByTimeAsync(300_000);
+        expect(checks.published).toHaveLength(1);
+        expect(transport.getStatus().connected).toBe(true);
+        connection.emit('unblocked');
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(transport.getStatus().connected).toBe(false);
+        await transport.close();
+    });
+
+    it('an account that may not publish the check keeps its connection, with one warning', async () => {
+        const { transport, checks, warnings, errors } = await startChecked();
+        await jest.advanceTimersByTimeAsync(30_000);
+        checks.emit('error', Object.assign(new Error('Channel closed by server: 403 (ACCESS-REFUSED)'), { code: 403 }));
+        await jest.advanceTimersByTimeAsync(300_000);
+        expect(transport.getStatus().connected).toBe(true);
+        expect(errors).toEqual([]);
+        expect(warnings).toEqual([expect.stringMatching(/Binding check disabled/)]);
+        await transport.close();
+    });
+
+    it('bindingCheckInterval sets the interval, and 0 turns the check off', async () => {
+        const fast = await startChecked({ bindingCheckInterval: 1_000 });
+        await jest.advanceTimersByTimeAsync(1_000);
+        expect(fast.checks.published).toHaveLength(1);
+        await fast.transport.close();
+        const off = await startChecked({ bindingCheckInterval: 0 });
+        await jest.advanceTimersByTimeAsync(600_000);
+        expect(off.checks.published).toHaveLength(0);
+        await off.transport.close();
+        for (const bindingCheckInterval of [999, NaN, 1000.5, -1]) {
+            expect(() => new AMQPServerTransport({ ...serverOptions, bindingCheckInterval })).toThrow(/Binding check interval/);
+        }
+    });
+
+    it('stops with the transport', async () => {
+        const { transport, checks } = await startChecked();
+        await transport.close();
+        await jest.advanceTimersByTimeAsync(300_000);
+        expect(checks.published).toHaveLength(0);
+    });
+});
+
 // ─── §3 No protocol session ─────────────────────────────────────────────────
 
 describe('§3 no protocol session', () => {
@@ -496,7 +720,7 @@ describe('§3 no protocol session', () => {
         const { transport, channel, queueName } = await startServer();
         const seen: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { seen.push(message); };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c', replyTo: 'r' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { correlationId: 'c', replyTo: 'amq.gen-r' });
         expect(seen).toHaveLength(1);
         expect(seen[0]).toMatchObject({ method: 'tools/list' });
         await transport.close();
@@ -522,7 +746,7 @@ describe('§4 notifications are broadcast, never addressed', () => {
         const { transport, channel, queueName } = await startServer();
         let seen: JSONRPCMessage | undefined;
         transport.onmessage = (message) => { seen = message; };
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 3, method: 'tools/call' }, { correlationId: 'c3', replyTo: 'r3' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 3, method: 'tools/call' }, { correlationId: 'c3', replyTo: 'amq.gen-r3' });
         const internalId = (seen as { id: string }).id;
 
         await transport.send(
@@ -533,7 +757,7 @@ describe('§4 notifications are broadcast, never addressed', () => {
         expect(channel.published[0]!.routingKey).toBe('mcp.server-notification.notifications.progress');
 
         await transport.send({ jsonrpc: '2.0', id: internalId, result: {} } as JSONRPCMessage, { relatedRequestId: internalId });
-        expect(channel.sentToQueue[0]).toMatchObject({ queue: 'r3', options: { correlationId: 'c3' } });
+        expect(channel.sentToQueue[0]).toMatchObject({ queue: 'amq.gen-r3', options: { correlationId: 'c3' } });
         await transport.close();
     });
 });
@@ -617,7 +841,7 @@ describe('§6 delivery bounds', () => {
         const seen: JSONRPCMessage[] = [];
         transport.onmessage = (message) => { seen.push(message); };
         transport.onerror = () => undefined;
-        channel.deliver(queueName, content, { correlationId: 'c', replyTo: 'r' });
+        channel.deliver(queueName, content, { correlationId: 'c', replyTo: 'amq.gen-r' });
         expect(seen).toHaveLength(0);
         expect(channel.nacked).toHaveLength(1);
         expect(channel.nacked[0]!.requeue).toBe(false);
@@ -697,6 +921,48 @@ describe('connection lifecycle', () => {
             expect(routesOf(transport).size).toBe(0);
         });
 
+        describe.each([
+            ['server', () => new AMQPServerTransport({ ...serverOptions, reconnectDelay: 1000, maxReconnectAttempts: 1 })],
+            ['client', () => new AMQPClientTransport({ ...clientBase, reconnectDelay: 1000, maxReconnectAttempts: 1 })],
+        ])('the %s leaves no connection open', (_label, create) => {
+            it('when it is closed during start()', async () => {
+                const transport = create();
+                const late = createMockConnection(createMockChannel());
+                transport._connectFn = async () => { await transport.close(); return late as any; };
+                await expect(transport.start()).rejects.toThrow('closed while connecting');
+                expect(late.closedCount).toBe(1);
+            });
+
+            it('when it is closed during a reconnect', async () => {
+                const transport = create();
+                const first = createMockConnection(createMockChannel());
+                const late = createMockConnection(createMockChannel());
+                transport._connectFn = async () => first as any;
+                await transport.start();
+                transport._connectFn = async () => { await transport.close(); return late as any; };
+                first.emit('close');
+                await jest.advanceTimersByTimeAsync(1000);
+                expect(late.closedCount).toBe(1);
+            });
+
+            it('when its last attempt connects and cannot set up its queue', async () => {
+                const transport = create();
+                const first = createMockConnection(createMockChannel());
+                const channel = createMockChannel();
+                channel.assertQueue = async () => { throw new Error('refused'); };
+                const last = createMockConnection(channel);
+                transport._connectFn = async () => first as any;
+                await transport.start();
+                const onclose = jest.fn();
+                transport.onclose = onclose;
+                transport._connectFn = async () => last as any;
+                first.emit('close');
+                await jest.advanceTimersByTimeAsync(1000);
+                expect(onclose).toHaveBeenCalledTimes(1);
+                expect(last.closedCount).toBe(1);
+            });
+        });
+
         it('an error and a close together schedule only one reconnect', async () => {
             let connects = 0;
             const transport = new AMQPServerTransport({ ...serverOptions, reconnectDelay: 1000 });
@@ -716,6 +982,39 @@ describe('connection lifecycle', () => {
 });
 
 // ─── Broker consumer cancel (OD test_amqp_consumer_cancel.js) ───────────────
+
+describe('the kind of a reported error', () => {
+    it('tells refused messages from connection failures, on the object the caller receives', async () => {
+        const { transport, channel, connection, queueName } = await startServer();
+        const errors: Error[] = [];
+        transport.onerror = (error) => { errors.push(error); };
+        channel.deliver(queueName, Buffer.from('{nope'));
+        channel.deliver(queueName, Buffer.alloc(2 * 1024 * 1024));
+        const refused = Object.assign(new Error('Channel closed by server: 403 (ACCESS-REFUSED)'), { code: 403 });
+        channel.emit('error', refused);
+        connection.emit('error', new Error('Heartbeat timeout'));
+        channel.cancelConsumer(queueName);
+
+        expect(errors.map(getAmqpErrorKind)).toEqual(['message', 'message', 'connection', 'connection', 'connection']);
+        expect(errors[2]).toBe(refused); // the driver's own error, with its code and full text
+        expect(Object.keys(refused)).toEqual(['code']);
+        expect([new Error('x'), null, undefined, 'x'].map(getAmqpErrorKind)).toEqual(Array(4).fill(undefined));
+        await transport.close();
+    });
+
+    it('a failed start() is a connection error, and status counts reconnect attempts', async () => {
+        const transport = new AMQPServerTransport({ ...serverOptions, logger: silentLogger() });
+        transport._connectFn = async () => { throw new Error('refused'); };
+        expect(getAmqpErrorKind(await transport.start().catch((e: unknown) => e))).toBe('connection');
+        await transport.close();
+
+        const { transport: running, connection } = await startServer();
+        expect(running.getStatus().reconnectAttempts).toBe(0);
+        connection.emit('close');
+        expect(running.getStatus().reconnectAttempts).toBe(1);
+        await running.close();
+    });
+});
 
 describe('broker consumer cancel', () => {
     it('marks the transport not connected and reports why', async () => {
@@ -737,7 +1036,7 @@ describe('broker consumer cancel', () => {
     it('an ordinary delivery does not disconnect the transport', async () => {
         const { transport, channel, queueName } = await startServer();
         transport.onmessage = () => undefined;
-        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { replyTo: 'r', correlationId: 'c' });
+        channel.deliver(queueName, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { replyTo: 'amq.gen-r', correlationId: 'c' });
         expect(transport.getStatus().connected).toBe(true);
         await transport.close();
     });
@@ -755,7 +1054,7 @@ describe('broker consumer cancel', () => {
 // ─── Client wire contract ───────────────────────────────────────────────────
 
 describe('client wire contract', () => {
-    const clientOptions = { amqpUrl: 'amqp://localhost', serverQueuePrefix: 'test.queue', exchangeName: 'test.exchange' };
+    const clientOptions = clientBase;
 
     async function startClient() {
         const channel = createMockChannel();
@@ -876,6 +1175,106 @@ describe('client wire contract', () => {
         expect(channel.published[0]!.options.correlationId).not.toBe(channel.published[1]!.options.correlationId);
         await client.close();
         await other.client.close();
+    });
+
+    describe('§2 delivers from the reply queue only the answer to a request in progress', () => {
+        async function pending(options: { responseTimeout?: number } = {}) {
+            const channel = createMockChannel();
+            const client = new AMQPClientTransport({ ...clientOptions, ...options });
+            client._connectFn = async () => createMockConnection(channel) as any;
+            await client.start();
+            const seen: JSONRPCMessage[] = [];
+            const errors: Error[] = [];
+            client.onmessage = (message) => { seen.push(message); };
+            client.onerror = (error) => { errors.push(error); };
+            await client.send({ jsonrpc: '2.0', id: 0, method: 'tools/list' } as JSONRPCMessage);
+            const { replyTo, correlationId } = channel.published[0]!.options as { replyTo: string; correlationId: string };
+            const reply = (body: Record<string, unknown>, properties: Record<string, unknown> = { correlationId }) =>
+                channel.deliver(replyTo, { jsonrpc: '2.0', ...body }, properties);
+            return { client, channel, seen, errors, reply };
+        }
+
+        it.each<[string, Record<string, unknown>, Record<string, unknown> | undefined]>([
+            ['an unknown correlationId', { id: 0, result: {} }, { correlationId: 'other' }],
+            ['no correlationId', { id: 0, result: {} }, {}],
+            ['another id', { id: 1, result: {} }, undefined],
+            ['the id as a string', { id: '0', result: {} }, undefined],
+            ['no id', { result: {} }, undefined],
+            ['a request', { id: 0, method: 'sampling/createMessage' }, undefined],
+            ['a notification', { method: 'notifications/message' }, undefined],
+        ])('drops %s, and the real answer still arrives', async (_label, body, properties) => {
+            const { client, channel, seen, errors, reply } = await pending();
+            reply(body, properties);
+            expect(seen).toEqual([]);
+            expect(errors).toHaveLength(1);
+            expect(getAmqpErrorKind(errors[0])).toBe('message');
+            expect(channel.acked).toHaveLength(1);
+            reply({ id: 0, result: { ok: true } });
+            expect(seen).toEqual([{ jsonrpc: '2.0', id: 0, result: { ok: true } }]);
+            await client.close();
+        });
+
+        it('delivers one answer, and an error counts as one', async () => {
+            const { client, seen, errors, reply } = await pending();
+            reply({ id: 0, error: { code: -32603, message: 'no' } });
+            reply({ id: 0, result: {} });
+            expect(seen).toHaveLength(1);
+            expect(errors).toHaveLength(1);
+            await client.close();
+        });
+
+        it('delivers an answer that arrives after responseTimeout', async () => {
+            const { client, seen, errors, reply } = await pending({ responseTimeout: 10 });
+            await wait(30);
+            expect(errors.map((e) => [e.message, getAmqpErrorKind(e)])).toEqual([['Request timeout after 10ms for tools/list', 'message']]);
+            reply({ id: 0, result: {} });
+            expect(seen).toHaveLength(1);
+            await client.close();
+        });
+    });
+
+    describe('the exchange is looked up, not declared', () => {
+        const refusal = (code: number) => Object.assign(new Error(`Operation failed: ${code}`), { code });
+
+        async function start(lookup: number | undefined, declare?: number) {
+            const channels = [createMockChannel(), createMockChannel()];
+            if (lookup) channels[0]!.checkExchange = async () => { throw refusal(lookup); };
+            if (declare) channels[1]!.assertExchange = async () => { throw refusal(declare); };
+            const connection = createMockConnection(channels[0]!);
+            let next = 0;
+            connection.createChannel = async () => channels[next++]!;
+            const client = new AMQPClientTransport(clientOptions);
+            client._connectFn = async () => connection as any;
+            const error = await client.start().then(() => undefined, (e: Error) => e);
+            await client.close();
+            return { channels, error };
+        }
+
+        it('an existing exchange is only looked up', async () => {
+            const { channels, error } = await start(undefined);
+            expect(error).toBeUndefined();
+            expect(channels[0]!.checkedExchanges).toEqual(['test.exchange.mcp.routing']);
+            expect(channels.flatMap((c) => c.assertedExchanges)).toEqual([]);
+        });
+
+        it('a missing one is declared, as before', async () => {
+            const { channels, error } = await start(404);
+            expect(error).toBeUndefined();
+            expect(channels[1]!.assertedExchanges).toEqual([
+                { exchange: 'test.exchange.mcp.routing', type: 'topic', options: { durable: true } },
+            ]);
+            expect(channels[1]!.bindings).toHaveLength(1);
+        });
+
+        it('a missing one that the account may not declare says to start the server', async () => {
+            const { error } = await start(404, 403);
+            expect(error).toMatchObject({ message: expect.stringMatching(/Start the server/), code: 404 });
+        });
+
+        it('any other refusal is reported as it is', async () => {
+            expect((await start(403)).error?.message).toBe('Operation failed: 403');
+            expect((await start(404, 406)).error?.message).toBe('Operation failed: 406');
+        });
     });
 
     it('rejects JSON-RPC responses: servers never initiate requests', async () => {
@@ -1236,6 +1635,62 @@ describe('runtime recovery', () => {
             expect(runtime.getStatus().recovery?.retryCount).toBe(2);
             await runtime.stop();
         });
+    });
+
+    describe('onRecoveryChange', () => {
+        beforeEach(() => { jest.useFakeTimers(); });
+        afterEach(() => { jest.useRealTimers(); });
+
+        async function run(onRecoveryChange: (status: AmqpRecoveryStatus) => void, failures: number, recoveryMaxRetries: number) {
+            const runtime = new AmqpServerRuntime({ logger: silentLogger(), onRecoveryChange });
+            let attempts = 0;
+            runtime._transportFactory = () => ({
+                start: async () => { if (++attempts <= failures) throw new Error(`broker unavailable (${attempts})`); },
+                close: async () => undefined,
+                getStatus: () => ({ enabled: true, connected: true }),
+            });
+            await runtime.start({ create: async () => createMockServer() as any }, { ...runtimeConfig, recoveryMaxRetries });
+            await jest.advanceTimersByTimeAsync(10_000);
+            return runtime;
+        }
+
+        it('reports the start, each attempt and the end of recovery, once each', async () => {
+            const changes: AmqpRecoveryStatus[] = [];
+            const runtime = await run((status) => { changes.push(status); }, 2, 5);
+            expect(changes.map((c) => [c.state, c.retryCount, c.lastError])).toEqual([
+                ['waiting', 0, 'broker unavailable (1)'],
+                ['attempting', 1, 'broker unavailable (1)'],
+                ['waiting', 1, 'broker unavailable (2)'],
+                ['attempting', 2, 'broker unavailable (2)'],
+                ['idle', 0, undefined],
+            ]);
+            await runtime.stop();
+            expect(changes.at(-1)!.state).toBe('stopped');
+        });
+
+        it('reports exhaustion', async () => {
+            const states: string[] = [];
+            await run((status) => { states.push(status.state); }, 99, 2);
+            expect(states).toEqual(['waiting', 'attempting', 'waiting', 'attempting', 'stopped']);
+        });
+
+        it('a callback that throws does not stop recovery', async () => {
+            const runtime = await run(() => { throw new Error('mine'); }, 1, 5);
+            expect(runtime.getStatus()).toMatchObject({ connected: true, recovery: { state: 'idle' } });
+            await runtime.stop();
+        });
+    });
+
+    it('passes every transport option on', async () => {
+        const runtime = new AmqpServerRuntime();
+        let options: unknown;
+        runtime._transportFactory = (given) => { options = given; throw new Error('enough'); };
+        const passed = {
+            maxInFlightRequests: 7, maxRoutes: 8, connectTimeout: 9, socketOptions: { ca: 'pem' },
+            allowedReplyQueues: ['a'], bindingCheckInterval: 1_000,
+        };
+        await runtime.start({ create: jest.fn() }, { ...runtimeConfig, autoRecoveryEnabled: false, ...passed });
+        expect(options).toMatchObject(passed);
     });
 
     it('reports disabled without connecting when the config is disabled', async () => {

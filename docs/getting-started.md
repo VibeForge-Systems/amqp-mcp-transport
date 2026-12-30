@@ -161,6 +161,8 @@ const result = await runtime.start(
 - **`getStatus()` is what a health endpoint needs.** It reports `connected` and the recovery
   loop's retry count, next retry time and last error. While a transport is attached, it also
   reports the exchange, the queue prefix and the transport's last error.
+- **`onRecoveryChange` tells you when that changes**, so an outage can be logged as it starts and
+  ends: `new AmqpServerRuntime({ onRecoveryChange: (recovery) => log.warn(recovery, "AMQP") })`.
 - **`stop()` cancels recovery and closes the transport.** Call it on shutdown.
 - **`send()` publishes a server notification** through whichever transport is current, such as
   `notifications/tools/list_changed`. It accepts notifications only.
@@ -209,17 +211,29 @@ older client sends none it can match.
 
 ## TLS, virtual hosts and heartbeats
 
-The transport passes `amqpUrl` to `amqplib.connect()` unchanged, so everything is set in the URL:
+The transport passes `amqpUrl` to `amqplib.connect()` unchanged:
 
 ```text
 amqps://user:password@broker.example.com:5671/my-vhost?heartbeat=30
 ```
 
-- **`amqps://`** connects with TLS and verifies the broker against Node's default CA bundle. For a
-  private CA, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` in the environment before Node starts.
-  Node reads it only at startup.
-- **Client certificates are not supported.** The transport passes no socket options to
-  `amqplib`, so mutual TLS is out of reach in 1.x. Authenticate with a username and password.
+- **`amqps://`** connects with TLS and verifies the broker against Node's default CA bundle.
+- **`socketOptions`** takes Node's TLS options, for a private CA or a client certificate:
+
+  ```ts
+  import { readFileSync } from "node:fs";
+
+  const socketOptions = {
+    ca: readFileSync("/etc/mcp/ca.pem"),          // instead of Node's CA bundle
+    cert: readFileSync("/etc/mcp/client.pem"),    // these two only if the broker asks for one
+    key: readFileSync("/etc/mcp/client-key.pem"),
+  };
+  new AMQPServerTransport({ /* … */ amqpUrl: "amqps://…", socketOptions });
+  ```
+
+  Both transports and `AmqpRuntimeConfig` accept it. TLS options have no effect on an `amqp://`
+  URL, which stays unencrypted. The client certificate does not replace the login unless the broker is
+  set up for that.
 - **The path is the virtual host.** Percent-encode it: `/` as the vhost is `%2F`.
 - **`heartbeat`**, `frameMax` and `channelMax` are query parameters. Without `heartbeat`, the
   broker's value applies.
@@ -250,6 +264,18 @@ The logger receives the transports' warnings, such as a failed teardown or a rou
 its namespace. Errors do not go to it.
 Connection failures, consumer cancels, dropped messages and response timeouts go only to the
 transport's `onerror`. With no `onerror` set, nothing reports them.
+
+`getAmqpErrorKind(error)` tells the two sorts apart: `'connection'` when the connection failed or
+could not be opened, `'message'` when one message was refused, dropped or not answered in time. A
+client can cause any number of the second sort, so limit how often you log them separately, or they
+can hide an outage:
+
+```ts
+server.server.onerror = (error) => {
+  if (getAmqpErrorKind(error) === "message") messageErrors.warn(error);  // rate-limited
+  else log.error({ error }, "AMQP transport error");
+};
+```
 
 On `connect()`, the SDK keeps any `onerror` you set on the transport and forwards every error to
 the `onerror` of your `Client` or `Server` as well, so set either one:

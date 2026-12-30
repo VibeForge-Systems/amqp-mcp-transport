@@ -20,6 +20,12 @@ renamed.
   limit. Raise `maxInFlightRequests` if your server normally has more in progress.
 - Opening a connection gives up after 30 seconds without an answer from the broker. It waited as
   long as the operating system did. `connectTimeout: 0` restores that.
+- The server refuses a request whose `replyTo` is not a broker-generated queue name (`amq.gen-*`) or
+  the broker's direct reply-to. Every 1.x client of this package uses the first. For other clients,
+  add their queues to `allowedReplyQueues`.
+- The server publishes one small message to its exchange every 30 seconds, to check that it is still
+  bound. `bindingCheckInterval: 0` turns that off.
+- A client declares the exchange only when it does not exist. It always declared it.
 
 ### Added
 
@@ -27,6 +33,13 @@ renamed.
   transport and in `AmqpRuntimeConfig`. A request over either limit gets JSON-RPC error `-32010`
   (`SERVER_BUSY_ERROR_CODE`, `data.reason: "server-busy"`) and does not run. TRANSPORT_CONTRACT §6.
 - **`connectTimeout`** on both transports and in `AmqpRuntimeConfig`.
+- **`socketOptions`** on both transports and in `AmqpRuntimeConfig`: TLS options for a private CA or a
+  client certificate, and `amqplib`'s other connection options.
+- **`allowedReplyQueues`** and **`bindingCheckInterval`** on the server transport and in
+  `AmqpRuntimeConfig`. TRANSPORT_CONTRACT §2 and §6.
+- **`getAmqpErrorKind(error)`** tells an error about one message from a connection failure.
+- **`onRecoveryChange`** on `AmqpServerRuntime`, called when recovery starts, retries, succeeds or
+  gives up, and **`reconnectAttempts`** in the transport's status.
 - **`redactAmqpUrl(text, knownUrl?)`**, which removes the credentials of AMQP URLs from a text.
 
 ### Changed
@@ -38,18 +51,29 @@ renamed.
   never sends such messages. TRANSPORT_CONTRACT §2 and §6.
 - **The client accepts only notifications from the server-notification namespace.** It drops
   requests and responses published there and reports them through `onerror`. TRANSPORT_CONTRACT §4.
+- **The client accepts only answers to its own requests in progress** from its reply queue. It reports
+  anything else through `onerror`. TRANSPORT_CONTRACT §2.
+- **A cancellation must carry the request's `user_id`** when the request carried one.
+  TRANSPORT_CONTRACT §2.
+- **A client needs no configure permission on the exchange** once the server has declared it.
+  SECURITY.md lists the permissions each side needs.
 - **A server notification sent while not connected is dropped** and `send()` resolves, on the
   transport and on a recovering `AmqpServerRuntime`. The SDK's `sendToolListChanged()` and its
   siblings do not await that promise. A response still rejects.
 
 ### Fixed
 
+- **A server whose exchange was deleted notices and binds again.** It stayed connected and received
+  nothing.
+- **Closing a transport while it connects, or running out of reconnect attempts, leaves no broker
+  connection open.**
 - **Routing entries are released** when a request is cancelled, when its response cannot be sent,
   and when the transport closes for good.
 - **A refused message no longer appears as the connection's error** in `getStatus()`, and no error
   text quotes a received message.
-- **No error, status field or log line contains the broker URL's credentials,** including when the
-  URL is invalid or a reserved character in its password is not percent-encoded.
+- **No error, status field or log line contains the broker URL or its password,** including when the
+  URL is invalid or a reserved character in its password is not percent-encoded. A refusal by the
+  broker is passed on as it is, and can name the user.
 - **The documentation no longer presents `prefetchCount` as a limit on work.** The server
   acknowledges a request before its handler finishes, which is unchanged.
 

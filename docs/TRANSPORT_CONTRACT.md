@@ -35,6 +35,10 @@ strategy returns such a key for a namespace, and still publishes the message.
 
 Responses never touch the exchange. They go straight to the requesting client's reply queue.
 
+The server declares the exchange. A client only looks it up (from 1.6.0), so it needs no configure
+permission on it. When the exchange does not exist yet, the client declares it with the same
+arguments if its account may, and fails otherwise.
+
 ## 1. Endpoint, not session
 
 The server exposes one AMQP endpoint per transport instance:
@@ -54,6 +58,15 @@ namespaces internal request ids. It is never negotiated, and it never appears on
   is sent to `replyTo` with the same `correlationId` and the client's own JSON-RPC id. The server
   refuses a request without both properties (from 1.6.0): it is dropped as §6 describes and does
   not run.
+- **The server answers only on a reply queue** (from 1.6.0). It accepts a `replyTo` that is a
+  broker-generated queue name (`amq.gen-*`, which is what the 1.x client uses) or the broker's
+  direct reply-to (`amq.rabbitmq.reply-to.*`), and refuses a request with any other. The server
+  option `allowedReplyQueues` adds names. A server's own request queue, any name that starts with
+  `${queuePrefix}.requests.`, is refused whatever that option says.
+- **A client accepts from its reply queue only the answer to a request it has in progress** (from
+  1.6.0): a response with the request's `correlationId` and JSON-RPC id, once. It drops anything
+  else and reports it through `onerror`. An answer that arrives after `responseTimeout` is still
+  accepted.
 - **A request's id is a finite number or a string of at most 256 characters** (from 1.6.0). The
   server refuses any other id.
 - **The server never keys response routing by the client-chosen JSON-RPC id.** Every client
@@ -73,8 +86,9 @@ namespaces internal request ids. It is never negotiated, and it never appears on
   - The server matches the header, as an exact string, against the requests it has in flight,
     and hands the SDK the cancellation with `params.requestId` set to that request's internal id,
     so the SDK aborts that handler's signal. It releases the request's routing entry, since the
-    SDK sends no response for a cancelled request. When the cancellation and the request both carry
-    `user_id`, they must be equal.
+    SDK sends no response for a cancelled request. When the request carried `user_id`,
+    the cancellation must carry the same one (from 1.6.0). When only the cancellation carries it,
+    it is not compared.
   - A cancellation without the header, or naming no request in flight, is acked and dropped.
     MCP lets a receiver ignore a cancellation, and a raw `params.requestId` never identifies a
     request across clients.
@@ -160,6 +174,16 @@ therefore unavailable.
 
   The request's transport timer stops with it. Client notifications are not published
   `mandatory`; one that no server receives is dropped.
+- **Lost binding** (from 1.6.0). Deleting the exchange removes the server's bindings and leaves its
+  queue, consumer and connection in place. Every `bindingCheckInterval` (default 30 s, 0 turns it
+  off) the server publishes one JSON-RPC notification, `notifications/binding-check`, `mandatory`
+  under `mcp.request.binding-check`, and expects it on its own queue.
+  - No client binds that namespace. The server consumes its own message without passing it on or
+    counting it. Any other receiver ignores it, as a notification it does not know.
+  - The binding is lost when the broker returns the message, when the exchange does not exist, or
+    when two checks in a row do not arrive and nothing else does. That is a connection failure: the
+    transport reports itself disconnected and recovers, which declares and binds again.
+  - An account that may not publish that key turns the check off, with one logged warning.
 - **TTLs.** The endpoint queue declares `x-message-ttl` (default 1 h) and `x-expires`
   (default 2 h).
 - **Recovery.**

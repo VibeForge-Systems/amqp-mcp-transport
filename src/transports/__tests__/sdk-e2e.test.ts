@@ -47,6 +47,7 @@ function createBroker() {
             },
             async prefetch() {},
             async assertExchange() {},
+            async checkExchange() {},
             async assertQueue(name: string) {
                 const queue = name || `amq.gen-${++seq}`;
                 if (!queues.has(queue)) queues.set(queue, []);

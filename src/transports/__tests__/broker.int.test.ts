@@ -10,7 +10,7 @@ import { AMQPClientTransport } from '../amqp-client-transport';
 import { AmqpServerRuntime } from '../amqp-server-runtime';
 import { AMQPServerTransport } from '../amqp-server-transport';
 import type { AMQPClientTransportOptions, AMQPServerTransportOptions } from '../types';
-import { brokerAddress, brokerUrl, testNamespace } from './support/broker';
+import { brokerAddress, brokerUrl, createAccount, testNamespace } from './support/broker';
 import { TcpProxy } from './support/tcp-proxy';
 import { until } from './support/until';
 
@@ -150,4 +150,37 @@ it('a login the broker refuses is reported without the credentials', async () =>
     );
     expect(result.error).toMatch(/ACCESS.REFUSED/);
     expect(JSON.stringify([result, runtime.getStatus()])).not.toMatch(/zoe|sesame/);
+});
+
+it.each<[string, (amqpUrl: string, exchangeName: string) => AMQPServerTransport | AMQPClientTransport]>([
+    ['server', (amqpUrl, exchangeName) => new AMQPServerTransport({ amqpUrl, exchangeName, queuePrefix: exchangeName, reconnectDelay: 1_000 })],
+    ['client', (amqpUrl, exchangeName) => new AMQPClientTransport({ amqpUrl, exchangeName, serverQueuePrefix: exchangeName, reconnectDelay: 1_000 })],
+])('a %s closed while it reconnects leaves no connection to the broker', async (_label, create) => {
+    const proxy = await TcpProxy.start(brokerAddress());
+    cleanups.push(() => proxy.close());
+    const transport = create(proxy.url(brokerUrl()), testNamespace('race'));
+    await transport.start();
+
+    proxy.stall(true);
+    proxy.dropAll();
+    await until('the reconnect is under way', () => proxy.connections === 1);
+    await transport.close();
+    proxy.stall(false);
+    await until('the connection is closed', () => proxy.connections === 0, 5_000);
+});
+
+it('a refusal by the broker is passed on, and can name the user but not the password or the URL', async () => {
+    const exchangeName = testNamespace('refusal');
+    const account = await createAccount({ configure: '^$', write: '^$', read: '^$' });
+    cleanups.push(account.remove);
+    const { username, password, host } = new URL(account.url);
+    const runtime = new AmqpServerRuntime();
+    cleanups.push(() => runtime.stop());
+    const result = await runtime.start(
+        { create: async () => new McpServer({ name: 'int', version: '1.0.0' }) },
+        { enabled: true, url: account.url, exchange: exchangeName, queuePrefix: exchangeName },
+    );
+    expect(result.error).toMatch(new RegExp(`access to .* refused for user '${username}'`));
+    const reported = JSON.stringify([result, runtime.getStatus()]);
+    for (const secret of [password, host, 'amqp://']) expect(reported).not.toContain(secret);
 });
