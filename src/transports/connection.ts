@@ -3,7 +3,8 @@
  * package index does not export this module.
  *
  * Every error that leaves here is safe to log and to serve from a status
- * endpoint: none carries the broker URL, its user name or its password.
+ * endpoint: none carries the broker URL or its password. The broker's own
+ * refusals are passed on as they are, and those can name the user.
  */
 
 import type { AMQPConnection } from "./amqp-server-transport.js";
@@ -14,7 +15,7 @@ export type AmqpConnectFn = (url: string, socketOptions?: AmqpSocketOptions) => 
 
 export const DEFAULT_CONNECT_TIMEOUT = 30_000;
 
-/** An `Error` for `error` whose text carries neither the broker URL nor its credentials. */
+/** An `Error` for `error` whose text carries neither the broker URL nor its password.  A refusal by the broker can name the user. */
 export function safeError(error: unknown, amqpUrl: string): Error {
     const resolved = error instanceof Error ? error : new Error(String(error));
     const message = redactAmqpUrl(resolved.message, amqpUrl);

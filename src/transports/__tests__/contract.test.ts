@@ -921,47 +921,46 @@ describe('connection lifecycle', () => {
             expect(routesOf(transport).size).toBe(0);
         });
 
-        it.each([
+        describe.each([
             ['server', () => new AMQPServerTransport({ ...serverOptions, reconnectDelay: 1000, maxReconnectAttempts: 1 })],
             ['client', () => new AMQPClientTransport({ ...clientBase, reconnectDelay: 1000, maxReconnectAttempts: 1 })],
-        ])('the %s leaves no connection open when it is closed while connecting, or gives up', async (_label, create) => {
-            const opened: Array<ReturnType<typeof createMockConnection>> = [];
-            const open = (channel = createMockChannel()) => {
-                const connection = createMockConnection(channel);
-                opened.push(connection);
-                return connection as any;
-            };
+        ])('the %s leaves no connection open', (_label, create) => {
+            it('when it is closed during start()', async () => {
+                const transport = create();
+                const late = createMockConnection(createMockChannel());
+                transport._connectFn = async () => { await transport.close(); return late as any; };
+                await expect(transport.start()).rejects.toThrow('closed while connecting');
+                expect(late.closedCount).toBe(1);
+            });
 
-            // Closed during start().
-            const first = create();
-            first._connectFn = async () => { await first.close(); return open(); };
-            await expect(first.start()).rejects.toThrow('closed while connecting');
-            expect(opened[0]!.closedCount).toBe(1);
+            it('when it is closed during a reconnect', async () => {
+                const transport = create();
+                const first = createMockConnection(createMockChannel());
+                const late = createMockConnection(createMockChannel());
+                transport._connectFn = async () => first as any;
+                await transport.start();
+                transport._connectFn = async () => { await transport.close(); return late as any; };
+                first.emit('close');
+                await jest.advanceTimersByTimeAsync(1000);
+                expect(late.closedCount).toBe(1);
+            });
 
-            // Closed during a reconnect.
-            const second = create();
-            second._connectFn = async () => open();
-            await second.start();
-            second._connectFn = async () => { await second.close(); return open(); };
-            opened[1]!.emit('close');
-            await jest.advanceTimersByTimeAsync(1000);
-            expect(opened[2]!.closedCount).toBe(1);
-
-            // The last attempt connects, and then cannot set up its queue.
-            const third = create();
-            third._connectFn = async () => open();
-            await third.start();
-            const onclose = jest.fn();
-            third.onclose = onclose;
-            third._connectFn = async () => {
+            it('when its last attempt connects and cannot set up its queue', async () => {
+                const transport = create();
+                const first = createMockConnection(createMockChannel());
                 const channel = createMockChannel();
                 channel.assertQueue = async () => { throw new Error('refused'); };
-                return open(channel);
-            };
-            opened[3]!.emit('close');
-            await jest.advanceTimersByTimeAsync(1000);
-            expect(onclose).toHaveBeenCalledTimes(1);
-            expect(opened[4]!.closedCount).toBe(1);
+                const last = createMockConnection(channel);
+                transport._connectFn = async () => first as any;
+                await transport.start();
+                const onclose = jest.fn();
+                transport.onclose = onclose;
+                transport._connectFn = async () => last as any;
+                first.emit('close');
+                await jest.advanceTimersByTimeAsync(1000);
+                expect(onclose).toHaveBeenCalledTimes(1);
+                expect(last.closedCount).toBe(1);
+            });
         });
 
         it('an error and a close together schedule only one reconnect', async () => {

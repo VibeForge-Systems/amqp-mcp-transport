@@ -71,8 +71,9 @@ renamed.
   and when the transport closes for good.
 - **A refused message no longer appears as the connection's error** in `getStatus()`, and no error
   text quotes a received message.
-- **No error, status field or log line contains the broker URL's credentials,** including when the
-  URL is invalid or a reserved character in its password is not percent-encoded.
+- **No error, status field or log line contains the broker URL or its password,** including when the
+  URL is invalid or a reserved character in its password is not percent-encoded. A refusal by the
+  broker is passed on as it is, and can name the user.
 - **The documentation no longer presents `prefetchCount` as a limit on work.** The server
   acknowledges a request before its handler finishes, which is unchanged.
 

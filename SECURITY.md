@@ -90,8 +90,10 @@ security is mostly broker security.
 - **Requests in progress are bounded.** The server answers requests over `maxInFlightRequests`, 100
   by default, with a busy error. The limit is shared by all clients: one that fills it keeps the
   others out. A cancelled tool that ignores its abort signal no longer counts.
-- **The broker URL is not reported.** Errors, `getStatus()` and log lines do not contain it or its
-  credentials. `redactAmqpUrl` does the same for your own log lines.
+- **The broker URL is not reported.** Errors, `getStatus()` and log lines never contain it or its
+  password. A refusal by the broker is passed on as it is, and can name the user, as in `access to
+  … refused for user '…'`. `redactAmqpUrl` removes the user name and password of URLs from your own
+  log lines.
 
 The design for 2.0.0 adds a principal model, in which the broker-validated `user_id` becomes each
 request's `authInfo`. [docs/BINDING.md](docs/BINDING.md) §9 specifies it. It is not in 1.x.
