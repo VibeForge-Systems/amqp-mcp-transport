@@ -42,9 +42,11 @@ import {
     generateCorrelationId,
     generateSessionId,
     isJSONRPCRequest,
+    parseMessage,
     routingExchangeName,
-    validateJSONRPC,
 } from "./amqp-utils.js";
+import { INVALID_CONNECT_TIMEOUT, isValidConnectTimeout } from "./broker-url.js";
+import { openConnection, safeError, type AmqpConnectFn } from "./connection.js";
 import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key.js";
 
 /**
@@ -116,7 +118,7 @@ export class AMQPClientTransport implements Transport {
      * instead of importing amqplib.  The signature matches `amqplib.connect()`.
      * @internal
      */
-    _connectFn?: (url: string) => Promise<AMQPConnection>;
+    _connectFn?: AmqpConnectFn;
 
     constructor(private options: AMQPClientTransportOptions) {
         this.validateOptions();
@@ -146,6 +148,9 @@ export class AMQPClientTransport implements Transport {
         if (!this.options.exchangeName) {
             throw new Error('exchangeName is required');
         }
+        if (!isValidConnectTimeout(this.options.connectTimeout)) {
+            throw new Error(INVALID_CONNECT_TIMEOUT);
+        }
     }
 
     /**
@@ -163,7 +168,7 @@ export class AMQPClientTransport implements Transport {
             this.connectionState.reconnectAttempts = 0;
             this.connectionState.lastError = undefined;
         } catch (error) {
-            const resolved = error instanceof Error ? error : new Error(String(error));
+            const resolved = safeError(error, this.options.amqpUrl);
             this.connectionState.lastError = resolved;
             this.onerror?.(resolved);
             throw resolved;
@@ -248,7 +253,7 @@ export class AMQPClientTransport implements Transport {
                 await channel.close();
             } catch (error) {
                 this.logger.warn('Error closing AMQP channel during teardown', {
-                    error: error instanceof Error ? error.message : String(error),
+                    error: safeError(error, this.options.amqpUrl).message,
                 });
             }
         }
@@ -257,7 +262,7 @@ export class AMQPClientTransport implements Transport {
                 await connection.close();
             } catch (error) {
                 this.logger.warn('Error closing AMQP connection during teardown', {
-                    error: error instanceof Error ? error.message : String(error),
+                    error: safeError(error, this.options.amqpUrl).message,
                 });
             }
         }
@@ -274,14 +279,13 @@ export class AMQPClientTransport implements Transport {
             }
         }
 
-        const connectFn = this._connectFn ?? await this.loadConnectFn();
-        this.connection = await connectFn(this.options.amqpUrl);
-        this.connection.on('error', (error) => this.handleConnectionError(error));
+        this.connection = await openConnection(this.options.amqpUrl, this.options.connectTimeout, this._connectFn);
+        this.connection.on('error', (error) => this.handleConnectionError(safeError(error, this.options.amqpUrl)));
         this.connection.on('close', () => this.handleConnectionClosed());
 
         this.channel = await this.connection.createChannel();
         this.channel.on('error', (error: unknown) =>
-            this.handleConnectionError(error instanceof Error ? error : new Error(String(error))),
+            this.handleConnectionError(safeError(error, this.options.amqpUrl)),
         );
         // Requests publish mandatory; the broker hands back any it cannot route.
         this.channel.on('return', (message: ReturnedMessage) => this.handleReturnedRequest(message));
@@ -392,7 +396,8 @@ export class AMQPClientTransport implements Transport {
                 return;
             }
 
-            const response = validateJSONRPC(JSON.parse(msg.content.toString()) as unknown);
+            const { message: response, error } = parseMessage(msg.content);
+            if (!response) throw error;
             const rawCorrelationId: unknown = msg.properties?.correlationId;
             const correlationId = typeof rawCorrelationId === 'string' ? rawCorrelationId : undefined;
 
@@ -440,7 +445,13 @@ export class AMQPClientTransport implements Transport {
                 if (msg.content.length > (this.options.maxMessageSize ?? 1_048_576)) {
                     this.onerror?.(new Error(`Incoming notification exceeds maxMessageSize (${msg.content.length} bytes)`));
                 } else {
-                    const notification = validateJSONRPC(JSON.parse(msg.content.toString()));
+                    // Only notifications belong here: responses arrive on the reply queue, and
+                    // servers send no requests over this transport (TRANSPORT_CONTRACT §4, §5).
+                    const { message: notification, error } = parseMessage(msg.content);
+                    if (!notification) throw error;
+                    if ('id' in notification || 'result' in notification || 'error' in notification) {
+                        throw new Error('Dropped a message from the server-notification namespace that is not a notification');
+                    }
                     this.onmessage?.(notification);
                 }
             } catch (error) {
@@ -578,7 +589,7 @@ export class AMQPClientTransport implements Transport {
                     this.connectionState.lastError = undefined;
                 })
                 .catch((error: unknown) => {
-                    this.connectionState.lastError = error instanceof Error ? error : new Error(String(error));
+                    this.connectionState.lastError = safeError(error, this.options.amqpUrl);
                     this.scheduleReconnect();
                 });
         }, delay);
@@ -591,15 +602,6 @@ export class AMQPClientTransport implements Transport {
         }
         this.closeNotified = true;
         this.onclose?.();
-    }
-
-    private async loadConnectFn(): Promise<(url: string) => Promise<AMQPConnection>> {
-        try {
-            const amqp = await import('amqplib');
-            return async (url: string) => (await amqp.connect(url)) as unknown as AMQPConnection;
-        } catch {
-            throw new Error('amqplib package not found. Please install with: npm install amqplib');
-        }
     }
 }
 

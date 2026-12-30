@@ -168,7 +168,26 @@ const result = await runtime.start(
 A request in flight when the transport is rebuilt is never answered. Clients own timeout and
 retry.
 
+## Limits on work
+
+The server works on at most `maxInFlightRequests` requests at once, 100 by default. It answers any
+more at once with JSON-RPC error `-32010` and `data.reason: "server-busy"`. Those did not run, so a
+client can retry them. Set the limit to what your tools can bear:
+
+```ts
+new AMQPServerTransport({ /* … */ maxInFlightRequests: 10 });
+```
+
+- **`prefetchCount` is not this limit.** It bounds unacknowledged deliveries, and the server
+  acknowledges a request before its handler finishes.
+- **A cancelled request stops counting at once.** The SDK does not tell the transport when a
+  cancelled handler ends, so a tool that ignores `extra.signal` can keep running outside the limit.
+  Have expensive tools honour the signal, or limit them yourself.
+
 ## Timeouts
+
+`connectTimeout` (default 30 seconds) bounds how long opening a connection waits for an answer from
+the broker.
 
 A request that no server is bound for fails at once with JSON-RPC error `-32000` and
 `data.reason: "no-route"`, because the broker returns it. A request that reaches a server but gets

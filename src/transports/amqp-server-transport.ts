@@ -17,10 +17,18 @@
  *  - Server notifications publish under `mcp.server-notification.*`, a
  *    namespace this server's own queue does not bind (no self-loopback).
  *  - Servers never initiate requests over this transport.
+ *  - The process holds one route per request in progress, and only for a
+ *    message the SDK will answer.  A request over the limit is answered with
+ *    a busy error and does not run.
  *  - A broker-side consumer cancel is treated as a connection failure.
  */
 
 import type { Channel, ConsumeMessage } from 'amqplib';
+import {
+    CancelledNotificationSchema,
+    isJSONRPCNotification as isSdkNotification,
+    isJSONRPCRequest as isSdkRequest,
+} from "@modelcontextprotocol/sdk/types.js";
 import type {
     AMQPServerTransportOptions,
     AmqpTransportStatus,
@@ -35,14 +43,16 @@ import type {
 import {
     CANCELLED_REQUEST_HEADER,
     ROUTING_PATTERNS,
+    SERVER_BUSY_ERROR_CODE,
     createDefaultLogger,
     detectMessageType,
     generateSessionId,
+    parseMessage,
     routingExchangeName,
     sanitizeJsonRpcMessage,
     validateAmqpConfig,
-    validateJSONRPC,
 } from "./amqp-utils.js";
+import { openConnection, safeError, type AmqpConnectFn } from "./connection.js";
 import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key.js";
 
 // Minimal connection interface to align with amqplib Promise API
@@ -65,6 +75,11 @@ interface RoutingInfo {
 const DEFAULT_MESSAGE_TTL = 3_600_000;
 const DEFAULT_QUEUE_TTL = 7_200_000;
 const DEFAULT_MAX_MESSAGE_SIZE = 1_048_576;
+const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 100;
+const DEFAULT_MAX_ROUTES = 10_000;
+// The longest string a client may use as a JSON-RPC id. It is held until the request is answered.
+const MAX_REQUEST_ID_LENGTH = 256;
+const BUSY_LOG_INTERVAL = 60_000;
 
 /**
  * AMQP Server Transport for Model Context Protocol
@@ -81,6 +96,9 @@ export class AMQPServerTransport implements Transport {
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private readonly maxMessageSize: number;
+    private readonly maxPending: number;
+    private busyRefusals = 0;
+    private busyLoggedAt = -Infinity;
     private readonly logger: TransportLogger;
     private readonly routingKeyFor: RoutingKeyResolver;
     private closing = false;
@@ -111,7 +129,7 @@ export class AMQPServerTransport implements Transport {
     ontransportclosed?: (error?: Error) => void;
 
     /** @internal Injectable connect function for testing. */
-    _connectFn?: (url: string) => Promise<AMQPConnection>;
+    _connectFn?: AmqpConnectFn;
 
     constructor(private readonly options: AMQPServerTransportOptions) {
         for (const field of ['amqpUrl', 'queuePrefix', 'exchangeName'] as const) {
@@ -124,6 +142,11 @@ export class AMQPServerTransport implements Transport {
             throw new Error(`Invalid AMQP server transport configuration: ${errors.join(', ')}`);
         }
         this.maxMessageSize = options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
+        // Every route is a request in progress, so one count is compared with the lower limit.
+        this.maxPending = Math.min(
+            options.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT_REQUESTS,
+            options.maxRoutes ?? DEFAULT_MAX_ROUTES,
+        );
         this.logger = options.logger ?? createDefaultLogger('AMQP_SERVER_TRANSPORT');
         this.routingKeyFor = createRoutingKeyResolver(options.routingKeyStrategy, this.logger);
         this.sessionId = generateSessionId();
@@ -164,7 +187,7 @@ export class AMQPServerTransport implements Transport {
             this.connectionState.lastError = undefined;
             this.startRoutingCleanup();
         } catch (error) {
-            const resolved = error instanceof Error ? error : new Error(String(error));
+            const resolved = safeError(error, this.options.amqpUrl);
             this.connectionState.lastError = resolved;
             this.onerror?.(resolved);
             throw resolved;
@@ -179,14 +202,26 @@ export class AMQPServerTransport implements Transport {
      * Notifications are published under `mcp.server-notification.*`.
      * Requests are rejected: servers do not initiate requests over this
      * transport, and the request namespace is the one this server consumes.
+     *
+     * While not connected, a notification is dropped and the promise resolves: it could reach
+     * no client, and the SDK sends `list_changed` without awaiting it, so a rejection would
+     * surface as an unhandled one.  A response still rejects, because a client is owed it.
      */
     async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
-        if (!this.connectionState.connected || !this.channel) {
-            throw new Error('Transport not connected');
-        }
-
         const cleanMessage = sanitizeJsonRpcMessage(message);
         const messageType = detectMessageType(cleanMessage);
+
+        if (!this.connectionState.connected || !this.channel) {
+            if (messageType === 'notification') {
+                this.logDroppedNotification(cleanMessage);
+                return;
+            }
+            if (messageType === 'response') {
+                // The handler has finished and nothing sends its response again.
+                this.routingInfoStore.delete(this.responseLookupId(cleanMessage, options));
+            }
+            throw new Error('Transport not connected');
+        }
 
         if (messageType === 'response') {
             this.handleResponseMessage(cleanMessage, options);
@@ -205,10 +240,22 @@ export class AMQPServerTransport implements Transport {
         const routingKey = this.routingKeyFor(cleanMessage, 'server-notification');
         const content = Buffer.from(JSON.stringify(cleanMessage));
 
-        this.channel.publish(exchangeName, routingKey, content, {
-            persistent: false,
-            timestamp: Date.now(),
-            contentType: 'application/json',
+        try {
+            this.channel.publish(exchangeName, routingKey, content, {
+                persistent: false,
+                timestamp: Date.now(),
+                contentType: 'application/json',
+            });
+        } catch {
+            // amqplib throws when the channel is already closed, which can be known here before
+            // the 'close' event has marked the transport disconnected.
+            this.logDroppedNotification(cleanMessage);
+        }
+    }
+
+    private logDroppedNotification(message: JSONRPCMessage): void {
+        this.logger.debug('Dropped a server notification: the transport is not connected', {
+            method: 'method' in message ? message.method : undefined,
         });
     }
 
@@ -224,18 +271,21 @@ export class AMQPServerTransport implements Transport {
             this.reconnectTimer = null;
         }
 
-        if (this.cleanupTimer) {
-            clearInterval(this.cleanupTimer);
-            this.cleanupTimer = null;
-        }
-
-        this.routingInfoStore.clear();
+        this.forgetRoutes();
 
         try {
             await this.teardownConnection();
         } finally {
             this.notifyClosed();
         }
+    }
+
+    private forgetRoutes(): void {
+        if (this.cleanupTimer) {
+            clearInterval(this.cleanupTimer);
+            this.cleanupTimer = null;
+        }
+        this.routingInfoStore.clear();
     }
 
     // ── Private: connection setup ───────────────────────────────────────────
@@ -253,7 +303,7 @@ export class AMQPServerTransport implements Transport {
                 await channel.close();
             } catch (error) {
                 this.logger.warn('Error closing AMQP channel during teardown', {
-                    error: error instanceof Error ? error.message : String(error),
+                    error: safeError(error, this.options.amqpUrl).message,
                 });
             }
         }
@@ -262,7 +312,7 @@ export class AMQPServerTransport implements Transport {
                 await connection.close();
             } catch (error) {
                 this.logger.warn('Error closing AMQP connection during teardown', {
-                    error: error instanceof Error ? error.message : String(error),
+                    error: safeError(error, this.options.amqpUrl).message,
                 });
             }
         }
@@ -282,14 +332,13 @@ export class AMQPServerTransport implements Transport {
             }
         }
 
-        const connectFn = this._connectFn ?? await this.loadConnectFn();
-        this.connection = await connectFn(this.options.amqpUrl);
-        this.connection.on('error', (error) => this.handleConnectionError(error));
+        this.connection = await openConnection(this.options.amqpUrl, this.options.connectTimeout, this._connectFn);
+        this.connection.on('error', (error) => this.handleConnectionError(safeError(error, this.options.amqpUrl)));
         this.connection.on('close', () => this.handleConnectionClosed());
 
         this.channel = await this.connection.createChannel();
         this.channel.on('error', (error: unknown) =>
-            this.handleConnectionError(error instanceof Error ? error : new Error(String(error))),
+            this.handleConnectionError(safeError(error, this.options.amqpUrl)),
         );
         if (this.options.prefetchCount) {
             await this.channel.prefetch(this.options.prefetchCount);
@@ -368,55 +417,139 @@ export class AMQPServerTransport implements Transport {
             return;
         }
 
+        let internalId: string | undefined;
         try {
             if (message.content.byteLength > this.maxMessageSize) {
-                this.onerror?.(new Error(`Incoming message exceeds maxMessageSize (${message.content.byteLength} bytes)`));
-                channel.nack(message, false, false);
-                return;
+                throw new Error(`Incoming message exceeds maxMessageSize (${message.content.byteLength} bytes)`);
             }
 
-            const jsonRpcMessage = validateJSONRPC(JSON.parse(message.content.toString('utf8')));
+            const { message: jsonRpcMessage, error } = parseMessage(message.content);
+            if (!jsonRpcMessage) {
+                throw error;
+            }
 
-            if ('id' in jsonRpcMessage && jsonRpcMessage.id !== undefined && jsonRpcMessage.id !== null) {
-                const correlationId =
-                    typeof message.properties.correlationId === 'string' ? message.properties.correlationId : undefined;
-                const replyTo = typeof message.properties.replyTo === 'string' ? message.properties.replyTo : undefined;
-                if (correlationId && replyTo) {
-                    // Rewrite the client-chosen id to a globally-unique internal id BEFORE handing the
-                    // message to the server, so two clients that both use id=1 do not collide in the
-                    // routing store. The response path rewrites the id back to the client's original.
-                    const internalId = `amqp-${this.sessionId}-${++this.internalIdSeq}`;
-                    const userId = typeof message.properties.userId === 'string' ? message.properties.userId : undefined;
-                    this.routingInfoStore.set(internalId, {
-                        correlationId,
-                        replyTo,
-                        timestamp: Date.now(),
-                        originalId: jsonRpcMessage.id as RequestId,
-                        ...(userId !== undefined ? { userId } : {}),
-                    });
-                    (jsonRpcMessage as { id: RequestId }).id = internalId;
+            if ('id' in jsonRpcMessage) {
+                const routing = this.routingFor(jsonRpcMessage, message);
+                // Rewrite the client-chosen id to a globally-unique internal id BEFORE handing the
+                // message to the server, so two clients that both use id=1 do not collide in the
+                // routing store. The response path rewrites the id back to the client's original.
+                internalId = `amqp-${this.sessionId}-${++this.internalIdSeq}`;
+                (jsonRpcMessage as { id: RequestId }).id = internalId;
+                // The SDK answers only what its own schema accepts. A route stored for anything
+                // else would never be consumed.
+                if (!isSdkRequest(jsonRpcMessage)) {
+                    throw new Error('Refused a message with an id that is not a valid JSON-RPC request');
                 }
-            } else if ((jsonRpcMessage as { method?: unknown }).method === 'notifications/cancelled') {
-                // The SDK finds the handler to abort by params.requestId, and the handler was keyed
-                // by the internal id above, so the client's own id never matches. Map the
-                // cancellation to the request it names, or drop it.
-                const internalId = this.cancelledRequestOf(message);
-                if (internalId === undefined) {
-                    channel.ack(message);
+                if (this.routingInfoStore.size >= this.maxPending) {
+                    this.refuseBusy(channel, routing);
+                    this.ackDelivery(channel, message);
                     return;
                 }
-                const params = ((jsonRpcMessage as { params?: Record<string, unknown> }).params ??= {});
-                params.requestId = internalId;
+                this.routingInfoStore.set(internalId, routing);
+            } else {
+                if (!isSdkNotification(jsonRpcMessage)) {
+                    throw new Error('Refused a message without an id that is not a valid JSON-RPC notification');
+                }
+                if (jsonRpcMessage.method === 'notifications/cancelled' && !this.resolveCancellation(jsonRpcMessage, message)) {
+                    this.ackDelivery(channel, message);
+                    return;
+                }
             }
 
             this.onmessage?.(jsonRpcMessage);
-            channel.ack(message);
+            this.ackDelivery(channel, message);
         } catch (error) {
-            const resolved = error instanceof Error ? error : new Error(String(error));
-            this.connectionState.lastError = resolved;
-            this.onerror?.(resolved);
+            // One message was refused; the connection is as healthy as before, so this never
+            // touches connectionState.lastError.
+            if (internalId !== undefined) {
+                this.routingInfoStore.delete(internalId);
+            }
             try { channel.nack(message, false, false); } catch { /* best-effort */ }
+            this.onerror?.(error instanceof Error ? error : new Error(String(error)));
         }
+    }
+
+    // Best-effort: amqplib throws when the channel has closed, which is the connection's failure and
+    // must not undo a request the SDK has already accepted.
+    private ackDelivery(channel: Channel, message: ConsumeMessage): void {
+        try { channel.ack(message); } catch { /* the broker has already dropped the delivery */ }
+    }
+
+    /** Where the response to a request goes.  Throws for a request that could not be answered. */
+    private routingFor(request: JSONRPCMessage & { id?: unknown }, message: ConsumeMessage): RoutingInfo {
+        const id = request.id;
+        const validId = typeof id === 'string' ? id.length <= MAX_REQUEST_ID_LENGTH : Number.isFinite(id);
+        if (!validId) {
+            throw new Error(
+                `Refused a message whose id is not a finite number or a string of at most ${MAX_REQUEST_ID_LENGTH} characters`,
+            );
+        }
+        const { correlationId, replyTo, userId } =
+            message.properties as { correlationId?: unknown; replyTo?: unknown; userId?: unknown };
+        if (typeof correlationId !== 'string' || !correlationId || typeof replyTo !== 'string' || !replyTo) {
+            throw new Error('Refused a request without both replyTo and correlationId: it could not be answered');
+        }
+        return {
+            correlationId,
+            replyTo,
+            timestamp: Date.now(),
+            originalId: id as RequestId,
+            ...(typeof userId === 'string' ? { userId } : {}),
+        };
+    }
+
+    /** Answer a request there is no room for.  It never reaches the SDK, so it did not run. */
+    private refuseBusy(channel: Channel, routing: RoutingInfo): void {
+        this.reply(channel, routing, {
+            jsonrpc: '2.0',
+            id: routing.originalId,
+            error: {
+                code: SERVER_BUSY_ERROR_CODE,
+                message: 'Server busy: too many requests in progress. The request did not run; retry later.',
+                data: { reason: 'server-busy' },
+            },
+        });
+        this.busyRefusals += 1;
+        const now = Date.now();
+        if (now - this.busyLoggedAt >= BUSY_LOG_INTERVAL) {
+            this.logger.warn('Answered requests with a busy error: the in-flight request limit is reached', {
+                limit: this.maxPending,
+                refused: this.busyRefusals,
+            });
+            this.busyLoggedAt = now;
+            this.busyRefusals = 0;
+        }
+    }
+
+    private reply(channel: Channel, routing: RoutingInfo, message: JSONRPCMessage): void {
+        channel.sendToQueue(routing.replyTo, Buffer.from(JSON.stringify(message)), {
+            correlationId: routing.correlationId,
+            contentType: 'application/json',
+            persistent: false,
+        });
+    }
+
+    /**
+     * Point a `notifications/cancelled` at the request it cancels and release that request's
+     * route.  False to drop the cancellation.
+     *
+     * The SDK finds the handler to abort by `params.requestId`, and the handler was keyed by the
+     * internal id, so the client's own id never matches.  The SDK sends no response for a
+     * cancelled request, so nothing else would ever consume the route.
+     */
+    private resolveCancellation(notification: JSONRPCMessage, message: ConsumeMessage): boolean {
+        const requestId = this.cancelledRequestOf(message);
+        if (requestId === undefined) {
+            return false;
+        }
+        const cancellation = notification as { params?: Record<string, unknown> };
+        cancellation.params = { ...cancellation.params, requestId };
+        if (!CancelledNotificationSchema.safeParse(notification).success) {
+            // The SDK would ignore it and still answer the request.
+            throw new Error('Refused an invalid notifications/cancelled');
+        }
+        this.routingInfoStore.delete(requestId);
+        return true;
     }
 
     /**
@@ -459,24 +592,19 @@ export class AMQPServerTransport implements Transport {
         // The server echoes back the (internal) id it received on onmessage, via relatedRequestId
         // or message.id. Look up routing by that internal id, then rewrite the outbound response's
         // id back to the client's original id so the client sees the id IT sent.
-        const lookupId = options?.relatedRequestId ?? ('id' in message ? message.id as RequestId | undefined : undefined);
-        if (lookupId === undefined || lookupId === null) {
-            throw new Error('No routing info available for response without request correlation');
-        }
-
+        const lookupId = this.responseLookupId(message, options);
         const routingInfo = this.routingInfoStore.get(lookupId);
         if (!routingInfo) {
-            throw new Error(`No routing info for related request ${String(lookupId)}`);
+            throw new Error(`No routing info for related request ${lookupId}`);
         }
         this.routingInfoStore.delete(lookupId);
 
-        const outboundMessage = { ...message, id: routingInfo.originalId } as JSONRPCMessage;
-        const content = Buffer.from(JSON.stringify(outboundMessage));
-        this.channel.sendToQueue(routingInfo.replyTo, content, {
-            correlationId: routingInfo.correlationId,
-            contentType: 'application/json',
-            persistent: false,
-        });
+        this.reply(this.channel, routingInfo, { ...message, id: routingInfo.originalId } as JSONRPCMessage);
+    }
+
+    // A message classified as a response has an id.
+    private responseLookupId(message: JSONRPCMessage, options?: TransportSendOptions): RequestId {
+        return options?.relatedRequestId ?? (message as { id: RequestId }).id;
     }
 
     // ── Private: recovery ───────────────────────────────────────────────────
@@ -513,6 +641,7 @@ export class AMQPServerTransport implements Transport {
         }
         if (this.connectionState.reconnectAttempts >= maxReconnectAttempts) {
             this.connectionState.lastError ??= new Error('Maximum reconnection attempts exceeded');
+            this.forgetRoutes();
             this.notifyClosed();
             return;
         }
@@ -530,7 +659,7 @@ export class AMQPServerTransport implements Transport {
                     this.connectionState.lastError = undefined;
                 })
                 .catch((error: unknown) => {
-                    this.connectionState.lastError = error instanceof Error ? error : new Error(String(error));
+                    this.connectionState.lastError = safeError(error, this.options.amqpUrl);
                     this.scheduleReconnect();
                 });
         }, reconnectDelay);
@@ -562,15 +691,6 @@ export class AMQPServerTransport implements Transport {
         this.closeNotified = true;
         this.ontransportclosed?.(this.connectionState.lastError);
         this.onclose?.();
-    }
-
-    private async loadConnectFn(): Promise<(url: string) => Promise<AMQPConnection>> {
-        try {
-            const amqp = await import('amqplib');
-            return async (url: string) => (await amqp.connect(url)) as unknown as AMQPConnection;
-        } catch {
-            throw new Error('amqplib package not found. Please install with: npm install amqplib');
-        }
     }
 }
 

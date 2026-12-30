@@ -12,8 +12,9 @@ cd amqp-mcp-transport
 npm install          # also builds dist/, via the prepare script
 ```
 
-Node 22 or later. The tests need no broker: they inject a fake connection. To run the examples
-against a real broker, start one with `docker compose up -d`, as the
+Node 22 or later. `npm test` needs no broker: those tests inject a fake connection. `npm run
+test:integration` runs the `*.int.test.ts` files against RabbitMQ 4.x, which `.vibeforge/rabbitmq.sh
+up` starts in Docker. To run the examples against a real broker, start one with `docker compose up -d`, as the
 [README](README.md#quick-start) shows.
 
 ## Before you open a pull request
@@ -21,7 +22,7 @@ against a real broker, start one with `docker compose up -d`, as the
 There is no hosted CI. The repository's own merge bar, `.vibeforge/gate.sh` (declared in
 `.vibeforge/gates.yaml`), is the bar: `npm ci` arms git hooks that run its fast checks (lint,
 typecheck, secret scan) before each commit and the full bar before each push. The full bar is lint,
-typecheck, build, tests, the tests again at the SDK peer floor (SDK 1.17.1 with zod 3, in a
+typecheck, build, tests, the integration tests against RabbitMQ 4.x, the unit tests again at the SDK peer floor (SDK 1.17.1 with zod 3, in a
 throwaway worktree), the examples build, `npm audit` and secret scans. Run it yourself with
 `npm run gate`; `.vibeforge/gate.sh --explain <check>` says why a check exists. It runs on one Node
 version, yours; `engines.node` is `>=22`, so test on 22 and on 24 when a change could differ.

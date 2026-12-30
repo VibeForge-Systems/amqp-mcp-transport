@@ -69,8 +69,18 @@ export interface AMQPTransportOptions {
     /** Maximum number of reconnection attempts */
     maxReconnectAttempts?: number | undefined;
 
-    /** Prefetch count for message consumption */
+    /**
+     * Unacknowledged deliveries the broker may have outstanding to this side.  It does not limit
+     * work: the server acknowledges a request when it hands it over, before its handler finishes.
+     * {@link AMQPServerTransportOptions.maxInFlightRequests} limits work.
+     */
     prefetchCount?: number | undefined;
+
+    /**
+     * Milliseconds without an answer from the broker before opening a connection is given up
+     * (default 30 000).  0 waits as long as the operating system does.
+     */
+    connectTimeout?: number | undefined;
 
     /** Message time-to-live in milliseconds */
     messageTTL?: number | undefined;
@@ -97,6 +107,19 @@ export interface AMQPTransportOptions {
 export interface AMQPServerTransportOptions extends AMQPTransportOptions {
     /** Prefix for server queues */
     queuePrefix: string;
+
+    /**
+     * Requests the server works on at once (default 100).  A request over the limit is answered
+     * at once with a JSON-RPC error, `SERVER_BUSY_ERROR_CODE`, and does not run.  A request counts
+     * until it is answered or cancelled, or until `messageTTL` has passed.
+     */
+    maxInFlightRequests?: number | undefined;
+
+    /**
+     * Reply routes the server holds in memory (default 10 000), a backstop for deployments that
+     * raise `maxInFlightRequests`.  A request over it is answered in the same way.
+     */
+    maxRoutes?: number | undefined;
 }
 
 /**
@@ -176,7 +199,11 @@ export interface AmqpRuntimeConfig {
     url: string;
     exchange: string;
     queuePrefix: string;
+    /** Unacknowledged deliveries.  It does not limit work; `maxInFlightRequests` does. */
     prefetch?: number | undefined;
+    maxInFlightRequests?: number | undefined;
+    maxRoutes?: number | undefined;
+    connectTimeout?: number | undefined;
     reconnectDelay?: number | undefined;
     maxReconnectAttempts?: number | undefined;
     messageTTL?: number | undefined;
