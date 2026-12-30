@@ -20,7 +20,8 @@
  *  - The process holds one route per request in progress, and only for a
  *    message the SDK will answer.  A request over the limit is answered with
  *    a busy error and does not run.
- *  - A broker-side consumer cancel is treated as a connection failure.
+ *  - A broker-side consumer cancel is treated as a connection failure, and
+ *    so is a binding that has disappeared.
  */
 
 import type { Channel, ConsumeMessage } from 'amqplib';
@@ -52,7 +53,10 @@ import {
     sanitizeJsonRpcMessage,
     validateAmqpConfig,
 } from "./amqp-utils.js";
+import { BindingCheck, DEFAULT_BINDING_CHECK_INTERVAL } from "./binding-check.js";
 import { openConnection, safeError, type AmqpConnectFn } from "./connection.js";
+import { markError } from "./errors.js";
+import { createReplyQueuePolicy } from "./reply-queue.js";
 import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key.js";
 
 // Minimal connection interface to align with amqplib Promise API
@@ -101,6 +105,8 @@ export class AMQPServerTransport implements Transport {
     private busyLoggedAt = -Infinity;
     private readonly logger: TransportLogger;
     private readonly routingKeyFor: RoutingKeyResolver;
+    private readonly mayReplyTo: (replyTo: string) => boolean;
+    private bindingCheck: BindingCheck | null = null;
     private closing = false;
     private closeNotified = false;
     // True while connect() is intentionally tearing down the previous connection so the OLD
@@ -149,6 +155,7 @@ export class AMQPServerTransport implements Transport {
         );
         this.logger = options.logger ?? createDefaultLogger('AMQP_SERVER_TRANSPORT');
         this.routingKeyFor = createRoutingKeyResolver(options.routingKeyStrategy, this.logger);
+        this.mayReplyTo = createReplyQueuePolicy(options.queuePrefix, options.allowedReplyQueues);
         this.sessionId = generateSessionId();
     }
 
@@ -167,6 +174,7 @@ export class AMQPServerTransport implements Transport {
             exchange: this.options.exchangeName,
             queuePrefix: this.options.queuePrefix,
             error: this.connectionState.lastError?.message,
+            reconnectAttempts: this.connectionState.reconnectAttempts,
         };
     }
 
@@ -182,12 +190,16 @@ export class AMQPServerTransport implements Transport {
         this.closeNotified = false;
         try {
             await this.connect();
+            if (this.closing) {
+                await this.dropConnection();
+                throw new Error('Transport closed while connecting');
+            }
             this.connectionState.connected = true;
             this.connectionState.reconnectAttempts = 0;
             this.connectionState.lastError = undefined;
             this.startRoutingCleanup();
         } catch (error) {
-            const resolved = safeError(error, this.options.amqpUrl);
+            const resolved = markError(safeError(error, this.options.amqpUrl), 'connection');
             this.connectionState.lastError = resolved;
             this.onerror?.(resolved);
             throw resolved;
@@ -294,6 +306,8 @@ export class AMQPServerTransport implements Transport {
     // rejects close()), then null both fields. Shared by close() and connect() so there is one
     // teardown code path. Does NOT call notifyClosed() or set closing — callers own that.
     private async teardownConnection(): Promise<void> {
+        this.bindingCheck?.stop();
+        this.bindingCheck = null;
         const channel = this.channel;
         const connection = this.connection;
         this.channel = null;
@@ -318,21 +332,26 @@ export class AMQPServerTransport implements Transport {
         }
     }
 
+    /** Tear down the connection without its own close and error events starting a reconnect. */
+    private async dropConnection(): Promise<void> {
+        this.reconnecting = true;
+        try {
+            await this.teardownConnection();
+        } finally {
+            this.reconnecting = false;
+        }
+    }
+
     private async connect(): Promise<void> {
         // Close any pre-existing connection/channel before opening a new one so a reconnect does
         // not leak the old connection (and its half-open socket) and so the broker releases the
         // old exclusive queue before the new assertQueue runs. The reconnecting flag suppresses
         // the old connection's close/error handlers from scheduling a spurious reconnect.
         if (this.connection || this.channel) {
-            this.reconnecting = true;
-            try {
-                await this.teardownConnection();
-            } finally {
-                this.reconnecting = false;
-            }
+            await this.dropConnection();
         }
 
-        this.connection = await openConnection(this.options.amqpUrl, this.options.connectTimeout, this._connectFn);
+        this.connection = await openConnection(this.options, this._connectFn);
         this.connection.on('error', (error) => this.handleConnectionError(safeError(error, this.options.amqpUrl)));
         this.connection.on('close', () => this.handleConnectionClosed());
 
@@ -345,6 +364,15 @@ export class AMQPServerTransport implements Transport {
         }
 
         await this.setupInfrastructure();
+
+        this.bindingCheck = new BindingCheck(
+            this.connection,
+            routingExchangeName(this.options.exchangeName),
+            this.options.bindingCheckInterval ?? DEFAULT_BINDING_CHECK_INTERVAL,
+            this.logger,
+            (error) => this.handleConnectionError(error),
+        );
+        this.bindingCheck.start();
     }
 
     private async setupInfrastructure(): Promise<void> {
@@ -417,6 +445,11 @@ export class AMQPServerTransport implements Transport {
             return;
         }
 
+        if (this.bindingCheck?.consume(message)) {
+            this.ackDelivery(channel, message);
+            return;
+        }
+
         let internalId: string | undefined;
         try {
             if (message.content.byteLength > this.maxMessageSize) {
@@ -465,7 +498,7 @@ export class AMQPServerTransport implements Transport {
                 this.routingInfoStore.delete(internalId);
             }
             try { channel.nack(message, false, false); } catch { /* best-effort */ }
-            this.onerror?.(error instanceof Error ? error : new Error(String(error)));
+            this.onerror?.(markError(error, 'message'));
         }
     }
 
@@ -488,6 +521,9 @@ export class AMQPServerTransport implements Transport {
             message.properties as { correlationId?: unknown; replyTo?: unknown; userId?: unknown };
         if (typeof correlationId !== 'string' || !correlationId || typeof replyTo !== 'string' || !replyTo) {
             throw new Error('Refused a request without both replyTo and correlationId: it could not be answered');
+        }
+        if (!this.mayReplyTo(replyTo)) {
+            throw new Error('Refused a request whose replyTo is not an allowed reply queue');
         }
         return {
             correlationId,
@@ -557,8 +593,8 @@ export class AMQPServerTransport implements Transport {
      *
      * TRANSPORT_CONTRACT §2, and BINDING §11 rule 5 for 2.0.0's legacy era: the cancellation names
      * its request by header `mcp-request-message-id`, holding the request's `correlationId`,
-     * compared as an exact string with the requests in flight. When both messages carry `user_id`,
-     * they must be equal. A cancellation without the header, or matching nothing, is dropped: a
+     * compared as an exact string with the requests in flight. When the request carried `user_id`,
+     * the cancellation must carry the same one. A cancellation without the header, or matching nothing, is dropped: a
      * raw `params.requestId` never identifies a request across clients (every client numbers
      * from 0), and MCP lets a receiver ignore a cancellation. Passing it through unchanged would
      * also let a client that learned this server's internal id scheme cancel another's request.
@@ -574,10 +610,10 @@ export class AMQPServerTransport implements Transport {
             if (routing.correlationId !== key) {
                 continue;
             }
-            if (userId !== undefined && routing.userId !== undefined && userId !== routing.userId) {
-                return undefined;
+            // Another principal may have used the same correlationId, so keep looking.
+            if (routing.userId === undefined || routing.userId === userId) {
+                return internalId;
             }
-            return internalId;
         }
         return undefined;
     }
@@ -614,6 +650,8 @@ export class AMQPServerTransport implements Transport {
         if (this.reconnecting) {
             return;
         }
+        markError(error, 'connection');
+        this.bindingCheck?.stop();
         this.connectionState.connected = false;
         this.connectionState.lastError = error;
         this.onerror?.(error);
@@ -642,6 +680,8 @@ export class AMQPServerTransport implements Transport {
         if (this.connectionState.reconnectAttempts >= maxReconnectAttempts) {
             this.connectionState.lastError ??= new Error('Maximum reconnection attempts exceeded');
             this.forgetRoutes();
+            // The last attempt may have connected and then failed to set up its queue.
+            void this.dropConnection();
             this.notifyClosed();
             return;
         }
@@ -653,7 +693,12 @@ export class AMQPServerTransport implements Transport {
                 return;
             }
             void this.connect()
-                .then(() => {
+                .then(async () => {
+                    if (this.closing) {
+                        // close() ran while this was connecting and could not see the connection.
+                        await this.dropConnection();
+                        return;
+                    }
                     this.connectionState.connected = true;
                     this.connectionState.reconnectAttempts = 0;
                     this.connectionState.lastError = undefined;

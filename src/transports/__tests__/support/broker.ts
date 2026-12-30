@@ -39,16 +39,41 @@ export function managementUrl(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * GET a management API path on the default vhost, as the test user. Returns undefined for 404,
- * so a test can assert that an object is gone.
+ * Call a management API path on the default vhost, as the test user. GET unless `method` says
+ * otherwise. Returns undefined for 404, so a test can assert that an object is gone, and for an
+ * empty response.
  */
-export async function management<T = unknown>(path: string, env: NodeJS.ProcessEnv = process.env): Promise<T | undefined> {
-    const u = new URL(brokerUrl(env));
+export async function management<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T | undefined> {
+    const u = new URL(brokerUrl());
     const auth = Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64');
-    const res = await fetch(`${managementUrl(env)}/api${path}`, { headers: { authorization: `Basic ${auth}` } });
+    const res = await fetch(`${managementUrl()}/api${path}`, {
+        method,
+        headers: { authorization: `Basic ${auth}`, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
     if (res.status === 404) return undefined;
-    if (!res.ok) throw new Error(`management API ${path}: HTTP ${res.status}`);
-    return (await res.json()) as T;
+    if (!res.ok) throw new Error(`management API ${method} ${path}: HTTP ${res.status} ${await res.text()}`);
+    const text = await res.text();
+    return text ? (JSON.parse(text) as T) : undefined;
+}
+
+/**
+ * A broker account that exists for one test, with the given permissions on the default vhost.
+ * `topic` also limits the routing keys it may use on an exchange, which must exist.
+ */
+export async function createAccount(
+    permissions: { configure: string; write: string; read: string },
+    topic?: { exchange: string; write: string; read: string },
+): Promise<{ url: string; remove: () => Promise<unknown> }> {
+    const name = testNamespace('account');
+    const password = randomBytes(12).toString('hex');
+    await management(`/users/${name}`, 'PUT', { password, tags: '' });
+    await management(`/permissions/%2F/${name}`, 'PUT', permissions);
+    if (topic) await management(`/topic-permissions/%2F/${name}`, 'PUT', topic);
+    const u = new URL(brokerUrl());
+    u.username = name;
+    u.password = password;
+    return { url: u.toString(), remove: () => management(`/users/${name}`, 'DELETE') };
 }
 
 /**

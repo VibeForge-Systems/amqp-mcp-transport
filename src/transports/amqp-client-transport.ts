@@ -47,6 +47,7 @@ import {
 } from "./amqp-utils.js";
 import { INVALID_CONNECT_TIMEOUT, isValidConnectTimeout } from "./broker-url.js";
 import { openConnection, safeError, type AmqpConnectFn } from "./connection.js";
+import { markError } from "./errors.js";
 import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key.js";
 
 /**
@@ -55,6 +56,9 @@ import { createRoutingKeyResolver, type RoutingKeyResolver } from "./routing-key
  * server could not be reached".  The error's `data.reason` is `'no-route'`.
  */
 const NO_ROUTE_ERROR_CODE = -32000;
+// AMQP reply codes, which amqplib puts on the errors it rejects with.
+const ACCESS_REFUSED = 403;
+const NOT_FOUND = 404;
 // How many sent-but-unanswered requests the client remembers, to key their cancellations.
 const MAX_UNANSWERED_REQUESTS = 10_000;
 
@@ -164,11 +168,15 @@ export class AMQPClientTransport implements Transport {
         this.closeNotified = false;
         try {
             await this.connect();
+            if (this.closing) {
+                await this.dropConnection();
+                throw new Error('Transport closed while connecting');
+            }
             this.connectionState.connected = true;
             this.connectionState.reconnectAttempts = 0;
             this.connectionState.lastError = undefined;
         } catch (error) {
-            const resolved = safeError(error, this.options.amqpUrl);
+            const resolved = markError(safeError(error, this.options.amqpUrl), 'connection');
             this.connectionState.lastError = resolved;
             this.onerror?.(resolved);
             throw resolved;
@@ -268,22 +276,27 @@ export class AMQPClientTransport implements Transport {
         }
     }
 
+    /** Tear down the connection without its own close and error events starting a reconnect. */
+    private async dropConnection(): Promise<void> {
+        this.reconnecting = true;
+        try {
+            await this.teardownConnection();
+        } finally {
+            this.reconnecting = false;
+        }
+    }
+
     private async connect(): Promise<void> {
         // Tear down any previous connection first so a reconnect does not leak it.
         if (this.connection || this.channel) {
-            this.reconnecting = true;
-            try {
-                await this.teardownConnection();
-            } finally {
-                this.reconnecting = false;
-            }
+            await this.dropConnection();
         }
 
-        this.connection = await openConnection(this.options.amqpUrl, this.options.connectTimeout, this._connectFn);
+        this.connection = await openConnection(this.options, this._connectFn);
         this.connection.on('error', (error) => this.handleConnectionError(safeError(error, this.options.amqpUrl)));
         this.connection.on('close', () => this.handleConnectionClosed());
 
-        this.channel = await this.connection.createChannel();
+        this.channel = await this.openChannelOnExchange(this.connection);
         this.channel.on('error', (error: unknown) =>
             this.handleConnectionError(safeError(error, this.options.amqpUrl)),
         );
@@ -298,9 +311,6 @@ export class AMQPClientTransport implements Transport {
 
     private async setupInfrastructure(): Promise<void> {
         if (!this.channel) throw new Error('AMQP channel not established');
-
-        const exchangeName = routingExchangeName(this.options.exchangeName);
-        await this.channel.assertExchange(exchangeName, 'topic', { durable: true });
 
         // Exclusive response queue
         const responseQueueResult = await this.channel.assertQueue('', {
@@ -323,7 +333,48 @@ export class AMQPClientTransport implements Transport {
             this.safeAck(msg);
         }, { noAck: false });
 
-        await this.subscribeToNotifications(exchangeName);
+        await this.subscribeToNotifications(routingExchangeName(this.options.exchangeName));
+    }
+
+    /**
+     * A channel, once the routing exchange is known to exist.
+     *
+     * The server declares the exchange, and looking it up needs no permission on it, so a client
+     * account needs none to configure it.  Only when it is missing does the client try to declare
+     * it, which lets a client that has the permission start before its server.
+     */
+    private async openChannelOnExchange(connection: AMQPConnection): Promise<Channel> {
+        const exchangeName = routingExchangeName(this.options.exchangeName);
+        const channel = await connection.createChannel();
+        // The broker closes the channel on a failed lookup. The rejection below reports it.
+        const ignore = () => undefined;
+        channel.on('error', ignore);
+        try {
+            await channel.checkExchange(exchangeName);
+            return channel;
+        } catch (error) {
+            if ((error as { code?: unknown }).code !== NOT_FOUND) {
+                throw error;
+            }
+        }
+
+        const declaring = await connection.createChannel();
+        declaring.on('error', ignore);
+        try {
+            await declaring.assertExchange(exchangeName, 'topic', { durable: true });
+            return declaring;
+        } catch (error) {
+            if ((error as { code?: unknown }).code !== ACCESS_REFUSED) {
+                throw error;
+            }
+            throw Object.assign(
+                new Error(
+                    `Exchange '${exchangeName}' does not exist, and this account may not declare it. ` +
+                    'Start the server, which declares it, first.',
+                ),
+                { code: NOT_FOUND },
+            );
+        }
     }
 
     // ── Private: message sending ────────────────────────────────────────────
@@ -392,30 +443,31 @@ export class AMQPClientTransport implements Transport {
     private handleResponse(msg: ConsumeMessage): void {
         try {
             if (msg.content.length > (this.options.maxMessageSize ?? 1_048_576)) {
-                this.onerror?.(new Error(`Incoming message exceeds maxMessageSize (${msg.content.length} bytes)`));
+                this.onerror?.(markError(new Error(`Incoming message exceeds maxMessageSize (${msg.content.length} bytes)`), 'message'));
                 return;
             }
 
             const { message: response, error } = parseMessage(msg.content);
             if (!response) throw error;
-            const rawCorrelationId: unknown = msg.properties?.correlationId;
-            const correlationId = typeof rawCorrelationId === 'string' ? rawCorrelationId : undefined;
-
-            if (correlationId) {
-                const pending = this.pendingRequests.get(correlationId);
-                if (pending) {
-                    clearTimeout(pending.timeout);
-                    this.pendingRequests.delete(correlationId);
-                }
-                const id = (response as { id?: RequestId }).id;
-                if (id !== undefined && this.unansweredRequests.get(id) === correlationId) {
-                    this.unansweredRequests.delete(id);
-                }
+            // Deliver only the answer to a request this client sent and has not had answered. The
+            // correlationId and the id must both name it. A late answer, after responseTimeout,
+            // still counts: the SDK waits longer than the transport does.
+            const correlationId: unknown = msg.properties?.correlationId;
+            const id = (response as { id?: unknown }).id as RequestId;
+            const isResponse = !('method' in response) && ('result' in response || 'error' in response);
+            if (!isResponse || typeof correlationId !== 'string' || this.unansweredRequests.get(id) !== correlationId) {
+                throw new Error('Dropped a message from the reply queue that answers no request in progress');
+            }
+            this.unansweredRequests.delete(id);
+            const pending = this.pendingRequests.get(correlationId);
+            if (pending) {
+                clearTimeout(pending.timeout);
+                this.pendingRequests.delete(correlationId);
             }
 
             this.onmessage?.(response);
         } catch (error) {
-            this.onerror?.(error as Error);
+            this.onerror?.(markError(error, 'message'));
         }
     }
 
@@ -443,7 +495,7 @@ export class AMQPClientTransport implements Transport {
             }
             try {
                 if (msg.content.length > (this.options.maxMessageSize ?? 1_048_576)) {
-                    this.onerror?.(new Error(`Incoming notification exceeds maxMessageSize (${msg.content.length} bytes)`));
+                    this.onerror?.(markError(new Error(`Incoming notification exceeds maxMessageSize (${msg.content.length} bytes)`), 'message'));
                 } else {
                     // Only notifications belong here: responses arrive on the reply queue, and
                     // servers send no requests over this transport (TRANSPORT_CONTRACT §4, §5).
@@ -455,7 +507,7 @@ export class AMQPClientTransport implements Transport {
                     this.onmessage?.(notification);
                 }
             } catch (error) {
-                this.onerror?.(error as Error);
+                this.onerror?.(markError(error, 'message'));
             }
             this.safeAck(msg);
         }, { noAck: false });
@@ -507,7 +559,7 @@ export class AMQPClientTransport implements Transport {
         const timeout = setTimeout(() => {
             if (this.pendingRequests.has(correlationId)) {
                 this.pendingRequests.delete(correlationId);
-                this.onerror?.(new Error(`Request timeout after ${timeoutMs}ms for ${method ?? 'unknown'}`));
+                this.onerror?.(markError(new Error(`Request timeout after ${timeoutMs}ms for ${method ?? 'unknown'}`), 'message'));
             }
         }, timeoutMs);
         timeout.unref?.();
@@ -545,6 +597,7 @@ export class AMQPClientTransport implements Transport {
         if (this.reconnecting) {
             return;
         }
+        markError(error, 'connection');
         this.connectionState.connected = false;
         this.connectionState.lastError = error;
         this.onerror?.(error);
@@ -569,8 +622,10 @@ export class AMQPClientTransport implements Transport {
             return;
         }
         if (this.connectionState.reconnectAttempts >= maxAttempts) {
-            const error = new Error('Maximum reconnection attempts exceeded');
+            const error = markError(new Error('Maximum reconnection attempts exceeded'), 'connection');
             this.connectionState.lastError = error;
+            // The last attempt may have connected and then failed to set up its queues.
+            void this.dropConnection();
             this.onerror?.(error);
             this.notifyClosed();
             return;
@@ -583,7 +638,12 @@ export class AMQPClientTransport implements Transport {
             this.reconnectTimer = null;
             if (this.closing) return;
             void this.connect()
-                .then(() => {
+                .then(async () => {
+                    if (this.closing) {
+                        // close() ran while this was connecting and could not see the connection.
+                        await this.dropConnection();
+                        return;
+                    }
                     this.connectionState.connected = true;
                     this.connectionState.reconnectAttempts = 0;
                     this.connectionState.lastError = undefined;

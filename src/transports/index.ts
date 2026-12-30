@@ -13,6 +13,8 @@ export { AMQPServerTransport, AmqpServerTransport } from "./amqp-server-transpor
 export { AmqpServerRuntime, NativeAmqpRuntimeAdapter } from "./amqp-server-runtime.js";
 
 export * from "./amqp-utils.js";
+export { getAmqpErrorKind } from "./errors.js";
+export type { AmqpErrorKind } from "./errors.js";
 
 export type { AMQPConnection } from "./amqp-server-transport.js";
 export type { AmqpServerRuntimeOptions, RuntimeManagedTransport } from "./amqp-server-runtime.js";
@@ -25,6 +27,7 @@ export type {
     AmqpRuntimeConfig,
     AmqpRuntimeStartResult,
     AmqpServerFactory,
+    AmqpSocketOptions,
     AmqpTransportStatus,
     ConnectableServer,
     ConnectionState,

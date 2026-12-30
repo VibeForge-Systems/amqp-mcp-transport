@@ -18,15 +18,19 @@ new AMQPClientTransport(options: AMQPClientTransportOptions)
 An MCP SDK `Transport` for a `Client`. `AmqpClientTransport` is the same class.
 
 - **The constructor throws** if `amqpUrl`, `exchangeName` or `serverQueuePrefix` is missing.
-- **`start()`** connects, declares the exchange, an exclusive reply queue and an exclusive
+- **`start()`** connects, looks up the exchange, and declares an exclusive reply queue and an exclusive
   notification queue bound to `mcp.server-notification.#`. `Client.connect()` calls it. It is
-  idempotent and rejects if the broker is unreachable.
+  idempotent and rejects if the broker is unreachable. It declares the exchange only when it does
+  not exist, and rejects if the account may not.
 - **`send(message)`** publishes a request under `mcp.request.<method>` with `replyTo`, a new
   `correlationId` and `mandatory: true`, or a notification under
   `mcp.client-notification.<method>`. It throws `Transport not connected` while disconnected, and
   throws for a JSON-RPC response, since servers send no requests over this transport.
 - **Only notifications are accepted from the notification queue.** A request or response published
   there is dropped and reported through `onerror`. Server notifications are not authenticated.
+- **Only answers to its own requests are accepted from the reply queue**: a response with the
+  `correlationId` and id of a request in progress. Anything else is dropped and reported through
+  `onerror`.
 - **A request the broker returns unrouted fails at once.** The transport answers it with a
   JSON-RPC error for the request's own id: `code` `-32000`, and `data`
   `{ reason: "no-route", exchange, routingKey, replyCode, replyText }`. The SDK rejects the call
@@ -63,13 +67,15 @@ An MCP SDK `Transport` for an `McpServer` or `Server`. `AmqpServerTransport` is 
 - **Requests over `maxInFlightRequests` get a busy error**: `code` `-32010`
   (`SERVER_BUSY_ERROR_CODE`) and `data` `{ reason: "server-busy" }`. They did not run, so they are
   safe to retry. The `logger` gets one warning a minute at most while this happens.
+- **It checks its own binding** every `bindingCheckInterval`. If the exchange was deleted, the
+  transport reports itself disconnected and reconnects, which declares and binds it again.
 - **It refuses** a message that is not a valid JSON-RPC request or notification, a request without
-  both `replyTo` and `correlationId`, and an id that is not a finite number or a string of at most
+  both `replyTo` and `correlationId`, a `replyTo` that is not an allowed reply queue, and an id that is not a finite number or a string of at most
   256 characters. Each is dropped and reported through `onerror`.
 - **`close()`** stops reconnecting, clears the routing store, closes the channel and connection,
   and fires `onclose` and `ontransportclosed` once.
-- **`getStatus()`** returns an `AmqpTransportStatus`: `connected`, `exchange`, `queuePrefix` and
-  the last connection error. A refused message is not one.
+- **`getStatus()`** returns an `AmqpTransportStatus`: `connected`, `exchange`, `queuePrefix`,
+  `reconnectAttempts` (0 while connected) and the last connection error. A refused message is not one.
 - **`sessionId`** is the endpoint-instance id that names the queue. It is not an MCP session.
 - **`ontransportclosed(error?)`** fires once when the transport closes for good: on `close()`, or
   when reconnecting has run out of attempts. `AmqpServerRuntime` uses it.
@@ -81,11 +87,18 @@ cancelled, when sending its response fails, or after `messageTTL`.
 ## AmqpServerRuntime
 
 ```ts
-new AmqpServerRuntime<TServer extends ConnectableServer>(options?: { logger?: TransportLogger })
+new AmqpServerRuntime<TServer extends ConnectableServer>(options?: {
+  logger?: TransportLogger;
+  onRecoveryChange?: (status: AmqpRecoveryStatus) => void;
+})
 ```
 
 Owns one `AMQPServerTransport` and the server bound to it, and rebuilds both after the transport
 closes for good. `NativeAmqpRuntimeAdapter` is the same class.
+
+`onRecoveryChange` is called with the recovery status each time recovery starts waiting, makes an
+attempt, succeeds (`idle`) or ends (`stopped`: `stop()` was called, or the retries ran out). An
+exception it throws is logged and has no other effect.
 
 | Method | Returns | Does |
 | --- | --- | --- |
@@ -105,7 +118,7 @@ from every `create()`.
 | `enabled` | required | `false` makes `start()` a no-op |
 | `url`, `exchange`, `queuePrefix` | required | `amqpUrl`, `exchangeName`, `queuePrefix` |
 | `prefetch` | none | `prefetchCount` |
-| `maxInFlightRequests`, `maxRoutes`, `connectTimeout`, `reconnectDelay`, `maxReconnectAttempts`, `messageTTL`, `queueTTL`, `maxMessageSize`, `routingKeyStrategy` | as the server transport | the transport option of the same name |
+| `maxInFlightRequests`, `maxRoutes`, `allowedReplyQueues`, `bindingCheckInterval`, `connectTimeout`, `socketOptions`, `reconnectDelay`, `maxReconnectAttempts`, `messageTTL`, `queueTTL`, `maxMessageSize`, `routingKeyStrategy` | as the server transport | the transport option of the same name |
 | `autoRecoveryEnabled` | `true` | `false` disables runtime recovery |
 | `recoveryRetryInterval` | 30 000 ms | first delay after the transport closes |
 | `recoveryBackoffMultiplier` | 1.5 | growth per failed attempt |
@@ -130,6 +143,9 @@ extend them.
 | `maxInFlightRequests` | | 100 | Requests the server works on at once. More are answered with a busy error. |
 | `maxRoutes` | | 10 000 | Cap on stored routing entries, for servers that raise `maxInFlightRequests`. Same answer. |
 | `connectTimeout` | 30 000 ms | 30 000 ms | How long opening a connection may go without an answer from the broker. 0 waits indefinitely. |
+| `socketOptions` | none | none | `AmqpSocketOptions`: Node's TLS options (`ca`, `cert`, `key`, `servername`, …) and `noDelay`, `keepAlive`, `keepAliveDelay`, `clientProperties`, `credentials`. Passed to `amqplib.connect()`. `connectTimeout` wins over a `timeout` here. |
+| `allowedReplyQueues` | | `[]` | More `replyTo` names the server may answer on: exact names, or prefixes ending in `*`. `amq.gen-*` and direct reply-to are always allowed. |
+| `bindingCheckInterval` | | 30 000 ms | How often the server checks that its queue is still bound. At least 1 000, or 0 for never. |
 | `messageTTL` | 60 000 ms | 3 600 000 ms | `x-message-ttl` on the transport's queues. The server also drops unanswered routing entries after it. |
 | `queueTTL` | 300 000 ms | 7 200 000 ms | `x-expires` on the transport's queues |
 | `maxMessageSize` | 1 048 576 bytes | 1 048 576 bytes | Larger inbound messages are dropped and reported through `onerror` |
@@ -155,6 +171,7 @@ The routing helpers are what the transports themselves use.
 | `sanitizeJsonRpcMessage` | `(message) => JSONRPCMessage` | Copies a message, sets `jsonrpc: "2.0"` if missing and removes `_rabbitMQ*` keys |
 | `validateAmqpConfig` | `(config) => string[]` | The server constructor's checks; empty when valid. It never quotes `amqpUrl`. |
 | `redactAmqpUrl` | `(text, knownUrl?) => string` | Replaces the user name and password of every AMQP URL in `text` with `***`, unencoded reserved characters included |
+| `getAmqpErrorKind` | `(error: unknown) => 'message' \| 'connection' \| undefined` | Whether an error from a transport concerns one message or the connection. `undefined` for an error that is not a transport's. |
 | `SERVER_BUSY_ERROR_CODE` | `-32010` | The code of the server's busy error |
 | `generateSessionId`, `generateCorrelationId` | `() => string`, `(sessionId) => string` | The ids the transports use |
 | `createDefaultLogger` | `(scope) => TransportLogger` | The default stderr logger |
@@ -180,6 +197,7 @@ Besides the option and config types above, the package exports these for TypeScr
 | `ConnectableServer` | Anything with `connect(transport)`: `McpServer` and `Server` |
 | `RuntimeManagedTransport` | The part of a server transport the runtime uses |
 | `AMQPConnection`, `ConnectionState` | The connection shape the transports need, and their connection state |
+| `AmqpSocketOptions`, `AmqpErrorKind` | The `socketOptions` type, and the result of `getAmqpErrorKind` |
 | `RoutingKeyStrategy`, `RoutingMessageType`, `TransportLogger` | The strategy, its namespaces, and the logger |
 | `ParseResult`, `DefaultAMQPConfig`, `LogEntry`, `HealthCheckResult`, `AMQPStatus`, `AutoRecoveryConfig` | The utilities' results and inputs |
 | `JSONRPCMessage`, `JSONRPCNotification`, `RequestId`, `MessageExtraInfo`, `Transport`, `TransportSendOptions` | Re-exported from the SDK |

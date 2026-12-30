@@ -5,6 +5,7 @@
  * compatible with the official MCP SDK transport interface.
  */
 
+import type { ConnectionOptions as TlsConnectionOptions } from "node:tls";
 // Import MCP SDK types to ensure compatibility
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, JSONRPCNotification, MessageExtraInfo, RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -54,6 +55,21 @@ export interface TransportLogger {
 }
 
 /**
+ * Options for the broker socket, passed to `amqplib.connect()` unchanged: Node's TLS options for an
+ * `amqps://` URL (`ca`, `cert`, `key`, `passphrase`, `pfx`, `servername`, …), and amqplib's own.
+ * The host, port and login come from `amqpUrl`.
+ */
+export interface AmqpSocketOptions extends TlsConnectionOptions {
+    noDelay?: boolean | undefined;
+    keepAlive?: boolean | undefined;
+    keepAliveDelay?: number | undefined;
+    /** Extra client properties, such as `connection_name`, shown by the broker's management UI. */
+    clientProperties?: Record<string, unknown> | undefined;
+    /** Replaces the login in the URL, e.g. amqplib's `credentials.external()` for client certificates. */
+    credentials?: { mechanism: string; response(): Buffer } | undefined;
+}
+
+/**
  * Base configuration options for AMQP transport
  */
 export interface AMQPTransportOptions {
@@ -81,6 +97,9 @@ export interface AMQPTransportOptions {
      * (default 30 000).  0 waits as long as the operating system does.
      */
     connectTimeout?: number | undefined;
+
+    /** TLS and socket options for the broker connection */
+    socketOptions?: AmqpSocketOptions | undefined;
 
     /** Message time-to-live in milliseconds */
     messageTTL?: number | undefined;
@@ -120,6 +139,19 @@ export interface AMQPServerTransportOptions extends AMQPTransportOptions {
      * raise `maxInFlightRequests`.  A request over it is answered in the same way.
      */
     maxRoutes?: number | undefined;
+
+    /**
+     * Queues, besides broker-generated names and the broker's direct reply-to, that a request may
+     * name as its `replyTo`: exact names, or prefixes ending in `*`.  The server sends responses
+     * there under its own broker account.  It never sends one to a server's request queue.
+     */
+    allowedReplyQueues?: readonly string[] | undefined;
+
+    /**
+     * How often, in milliseconds, the server checks that its queue is still bound to the routing
+     * exchange (default 30 000, at least 1 000).  0 turns the check off.
+     */
+    bindingCheckInterval?: number | undefined;
 }
 
 /**
@@ -165,6 +197,8 @@ export interface AmqpTransportStatus {
     exchange?: string | undefined;
     queuePrefix?: string | undefined;
     error?: string | undefined;
+    /** Reconnect attempts by the transport itself since it was last connected. */
+    reconnectAttempts?: number | undefined;
     recovery?: AmqpRecoveryStatus | undefined;
 }
 
@@ -204,6 +238,9 @@ export interface AmqpRuntimeConfig {
     maxInFlightRequests?: number | undefined;
     maxRoutes?: number | undefined;
     connectTimeout?: number | undefined;
+    socketOptions?: AmqpSocketOptions | undefined;
+    allowedReplyQueues?: readonly string[] | undefined;
+    bindingCheckInterval?: number | undefined;
     reconnectDelay?: number | undefined;
     maxReconnectAttempts?: number | undefined;
     messageTTL?: number | undefined;

@@ -42,6 +42,12 @@ export interface RuntimeManagedTransport {
 
 export interface AmqpServerRuntimeOptions {
     logger?: TransportLogger | undefined;
+    /**
+     * Called with a copy of `getStatus().recovery` each time the recovery loop changes state:
+     * `waiting` (a retry is scheduled), `attempting`, `idle` (a transport is attached again) and
+     * `stopped` (retries are exhausted, or `stop()` was called).
+     */
+    onRecoveryChange?: ((status: AmqpRecoveryStatus) => void) | undefined;
 }
 
 export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableServer> {
@@ -105,6 +111,9 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
             maxInFlightRequests: config.maxInFlightRequests,
             maxRoutes: config.maxRoutes,
             connectTimeout: config.connectTimeout,
+            socketOptions: config.socketOptions,
+            allowedReplyQueues: config.allowedReplyQueues,
+            bindingCheckInterval: config.bindingCheckInterval,
             reconnectDelay: config.reconnectDelay,
             maxReconnectAttempts: config.maxReconnectAttempts,
             messageTTL: config.messageTTL,
@@ -137,6 +146,7 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
     // records an error must not report 'idle' while a retry is pending.
     private updateRecoveryStatus(overrides: Partial<AmqpRecoveryStatus>): void {
         const recoveryConfig = this.getRecoveryConfig();
+        const previous = this.recoveryStatus.state;
         this.recoveryStatus = {
             ...this.recoveryStatus,
             enabled: recoveryConfig.enabled,
@@ -148,6 +158,17 @@ export class AmqpServerRuntime<TServer extends ConnectableServer = ConnectableSe
             backoffMultiplier: recoveryConfig.backoffMultiplier,
             ...overrides,
         };
+        // 'disabled' to 'idle' is start() reading its config, not a change in recovery.
+        const { state } = this.recoveryStatus;
+        if (state === previous || (previous === 'disabled' && state === 'idle')) {
+            return;
+        }
+        try {
+            this.runtimeOptions.onRecoveryChange?.({ ...this.recoveryStatus });
+        } catch (error) {
+            // The application's callback must not be able to stop recovery.
+            this.runtimeOptions.logger?.error('onRecoveryChange threw', { error: String(error) });
+        }
     }
 
     private resetRecoveryState(): void {

@@ -52,6 +52,7 @@ function createMockChannel() {
 
     return {
         assertExchange: jest.fn(async (exchange: string) => { asserted.exchanges.push(exchange); }),
+        checkExchange: jest.fn(async () => ({})),
         assertQueue: jest.fn(async (name: string) => {
             const q = name || `amq.gen-${++queueCounter}`;
             asserted.queues.push(q);
@@ -271,7 +272,8 @@ describe('AMQPClientTransport', () => {
             t._connectFn = makeConnectFn(conn);
             await startTransport(t);
             expect(conn.createChannel).toHaveBeenCalled();
-            expect(ch.assertExchange).toHaveBeenCalledWith('test.exchange.mcp.routing', 'topic', expect.any(Object));
+            expect(ch.checkExchange).toHaveBeenCalledWith('test.exchange.mcp.routing');
+            expect(ch.assertExchange).not.toHaveBeenCalled();
             expect(ch.assertQueue).toHaveBeenCalled();
             expect(ch.consume).toHaveBeenCalled();
         });
@@ -330,7 +332,9 @@ describe('AMQPClientTransport', () => {
             await startTransport(t);
 
             const rq = ch._asserted.queues.find(q => q.startsWith('amq.gen-'))!;
-            ch._deliver(rq, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} })), { correlationId: 'c' });
+            await t.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' } as any);
+            const { correlationId } = ch._published[0]!.options;
+            ch._deliver(rq, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} })), { correlationId });
             expect(onmsg).toHaveBeenCalledTimes(1);
             expect(onmsg.mock.calls[0]![0]).toHaveProperty('result');
         });
@@ -422,12 +426,12 @@ describe('AMQPServerTransport', () => {
             const onmsg = jest.fn();
             t.onmessage = onmsg;
             await startTransport(t);
-            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'tools/list' })), { correlationId: 'c-42', replyTo: 'reply-q' });
+            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'tools/list' })), { correlationId: 'c-42', replyTo: 'amq.gen-reply-q' });
             expect(onmsg).toHaveBeenCalledTimes(1);
             // The SDK sees an internal id, never the client's raw id.
             const internalId = onmsg.mock.calls[0]![0].id;
             expect(internalId).not.toBe(42);
-            expect((t as any).routingInfoStore.get(internalId)).toMatchObject({ replyTo: 'reply-q', correlationId: 'c-42', originalId: 42 });
+            expect((t as any).routingInfoStore.get(internalId)).toMatchObject({ replyTo: 'amq.gen-reply-q', correlationId: 'c-42', originalId: 42 });
         });
 
         it('rejects messages missing jsonrpc:"2.0" (C3)', async () => {
@@ -436,7 +440,7 @@ describe('AMQPServerTransport', () => {
             const onerr = jest.fn(), onmsg = jest.fn();
             t.onerror = onerr; t.onmessage = onmsg;
             await startTransport(t);
-            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ id: 1, method: 'test' })), { correlationId: 'c', replyTo: 'r' });
+            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ id: 1, method: 'test' })), { correlationId: 'c', replyTo: 'amq.gen-r' });
             expect(onmsg).not.toHaveBeenCalled();
             expect(onerr).toHaveBeenCalled();
             expect(onerr.mock.calls[0]![0].message).toMatch(/jsonrpc/);
@@ -458,11 +462,11 @@ describe('AMQPServerTransport', () => {
             const onmsg = jest.fn();
             t.onmessage = onmsg;
             await startTransport(t);
-            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call' })), { correlationId: 'corr-99', replyTo: 'client-q' });
+            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call' })), { correlationId: 'corr-99', replyTo: 'amq.gen-client-q' });
             const internalId = onmsg.mock.calls[0]![0].id;
             await t.send({ jsonrpc: '2.0', id: internalId, result: { ok: true } } as any, { relatedRequestId: internalId });
             const sq = ch._sentToQueue[0]!;
-            expect(sq.queue).toBe('client-q');
+            expect(sq.queue).toBe('amq.gen-client-q');
             expect(sq.options.correlationId).toBe('corr-99');
             expect(sq.options.contentType).toBe('application/json');
             expect(JSON.parse(sq.content.toString()).id).toBe(99);
@@ -474,9 +478,9 @@ describe('AMQPServerTransport', () => {
             const onmsg = jest.fn();
             t.onmessage = onmsg;
             await startTransport(t);
-            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 50, method: 'x' })), { correlationId: 'c50', replyTo: 'rq' });
+            ch._deliver(ch._asserted.queues[0]!, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 50, method: 'x' })), { correlationId: 'c50', replyTo: 'amq.gen-rq' });
             await t.send({ jsonrpc: '2.0', id: onmsg.mock.calls[0]![0].id, result: {} } as any);
-            expect(ch._sentToQueue[0]!.queue).toBe('rq');
+            expect(ch._sentToQueue[0]!.queue).toBe('amq.gen-rq');
             expect(JSON.parse(ch._sentToQueue[0]!.content.toString()).id).toBe(50);
         });
 
@@ -494,8 +498,8 @@ describe('AMQPServerTransport', () => {
             t.onmessage = onmsg;
             await startTransport(t);
             const q = ch._asserted.queues[0]!;
-            ch._deliver(q, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })), { correlationId: 'c1', replyTo: 'q1' });
-            ch._deliver(q, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })), { correlationId: 'c2', replyTo: 'q2' });
+            ch._deliver(q, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })), { correlationId: 'c1', replyTo: 'amq.gen-q1' });
+            ch._deliver(q, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })), { correlationId: 'c2', replyTo: 'amq.gen-q2' });
             const id1 = onmsg.mock.calls[0]![0].id;
             const id2 = onmsg.mock.calls[1]![0].id;
             expect(id1).not.toBe(id2);
@@ -505,10 +509,10 @@ describe('AMQPServerTransport', () => {
             await t.send({ jsonrpc: '2.0', id: id1, result: { ok: 1 } } as any, { relatedRequestId: id1 });
 
             const byQueue = new Map(ch._sentToQueue.map(sq => [sq.queue, sq]));
-            expect(byQueue.get('q1')!.options.correlationId).toBe('c1');
-            expect(byQueue.get('q2')!.options.correlationId).toBe('c2');
-            expect(JSON.parse(byQueue.get('q1')!.content.toString())).toMatchObject({ id: 1, result: { ok: 1 } });
-            expect(JSON.parse(byQueue.get('q2')!.content.toString())).toMatchObject({ id: 1, result: { ok: 2 } });
+            expect(byQueue.get('amq.gen-q1')!.options.correlationId).toBe('c1');
+            expect(byQueue.get('amq.gen-q2')!.options.correlationId).toBe('c2');
+            expect(JSON.parse(byQueue.get('amq.gen-q1')!.content.toString())).toMatchObject({ id: 1, result: { ok: 1 } });
+            expect(JSON.parse(byQueue.get('amq.gen-q2')!.content.toString())).toMatchObject({ id: 1, result: { ok: 2 } });
             // The internal id never reaches the wire.
             for (const sq of ch._sentToQueue) expect(sq.content.toString()).not.toContain(String(id1));
         });

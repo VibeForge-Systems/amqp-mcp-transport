@@ -7,13 +7,8 @@
  */
 
 import type { AMQPConnection } from "./amqp-server-transport.js";
+import type { AmqpSocketOptions } from "./types.js";
 import { brokerUrlProblem, mayMisreadCredentials, redactAmqpUrl } from "./broker-url.js";
-
-/** The socket options this package passes as `amqplib.connect()`'s second argument. */
-export interface AmqpSocketOptions {
-    /** Milliseconds without socket activity before opening the connection is given up. */
-    timeout?: number;
-}
 
 export type AmqpConnectFn = (url: string, socketOptions?: AmqpSocketOptions) => Promise<AMQPConnection>;
 
@@ -36,17 +31,20 @@ function withCode(error: Error, source: unknown): Error {
 }
 
 export async function openConnection(
-    amqpUrl: string,
-    connectTimeout: number | undefined,
+    options: { amqpUrl: string; connectTimeout?: number | undefined; socketOptions?: AmqpSocketOptions | undefined },
     connectFn: AmqpConnectFn | undefined,
 ): Promise<AMQPConnection> {
+    const { amqpUrl, connectTimeout, socketOptions } = options;
     const problem = brokerUrlProblem(amqpUrl);
     if (problem) {
         throw new Error(problem);
     }
     const connect = connectFn ?? await loadConnectFn();
     try {
-        return await connect(amqpUrl, { timeout: connectTimeout ?? DEFAULT_CONNECT_TIMEOUT });
+        return await connect(amqpUrl, {
+            ...socketOptions,
+            timeout: connectTimeout ?? socketOptions?.timeout ?? DEFAULT_CONNECT_TIMEOUT,
+        });
     } catch (error) {
         if (mayMisreadCredentials(amqpUrl)) {
             throw withCode(
@@ -64,7 +62,7 @@ export async function openConnection(
 async function loadConnectFn(): Promise<AmqpConnectFn> {
     try {
         const amqp = await import('amqplib');
-        return async (url, socketOptions) => (await amqp.connect(url, socketOptions)) as unknown as AMQPConnection;
+        return async (url, socketOptions) => (await amqp.connect(url, socketOptions as Parameters<typeof amqp.connect>[1])) as unknown as AMQPConnection;
     } catch {
         throw new Error('amqplib package not found. Please install with: npm install amqplib');
     }
