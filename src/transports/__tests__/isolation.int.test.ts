@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AMQPClientTransport } from '../amqp-client-transport';
 import { AMQPServerTransport } from '../amqp-server-transport';
+import { getAmqpErrorKind } from '../errors';
 import type { AMQPServerTransportOptions } from '../types';
 import { brokerUrl, createAccount, testNamespace } from './support/broker';
 import { until } from './support/until';
@@ -81,6 +82,7 @@ it('a request that names an application queue leaves that queue empty', async ()
     });
     await until('the refusal', () => errors.length === 1);
     expect(errors[0]!.message).toMatch(/not an allowed reply queue/);
+    expect(getAmqpErrorKind(errors[0])).toBe('message'); // as the SDK passes it on
     await pause(200);
     expect((await channel.checkQueue(queue)).messageCount).toBe(0);
 });
@@ -115,6 +117,23 @@ it.each<[string, (channel: amqp.Channel, exchange: string) => Promise<unknown>]>
 
     await until('the server reports that it is not connected', () => !transport.getStatus().connected);
     expect(transport.getStatus().error).toMatch(/no longer bound/);
+    await until('the server is bound again', () => transport.getStatus().connected);
+    const { client } = await startClient(exchangeName);
+    expect(await callEcho(client)).toEqual(echo);
+});
+
+it('an exchange declared again with another type: the server reports why, and serves once it is gone', async () => {
+    const exchangeName = testNamespace('retyped');
+    const { transport, errors } = await startServer(exchangeName, { maxReconnectAttempts: 100 });
+    const channel = await startChannel();
+    await channel.deleteExchange(routing(exchangeName));
+    await channel.assertExchange(routing(exchangeName), 'direct', { durable: true });
+
+    await until('the server reports the mismatch', () => /PRECONDITION.FAILED/.test(transport.getStatus().error ?? ''));
+    expect(transport.getStatus().connected).toBe(false);
+    expect(new Set(errors.map(getAmqpErrorKind))).toEqual(new Set(['connection']));
+
+    await channel.deleteExchange(routing(exchangeName));
     await until('the server is bound again', () => transport.getStatus().connected);
     const { client } = await startClient(exchangeName);
     expect(await callEcho(client)).toEqual(echo);
