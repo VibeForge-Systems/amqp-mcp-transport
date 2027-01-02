@@ -27,6 +27,10 @@ container="${VF_RABBITMQ_CONTAINER:-amqp-mcp-transport-rabbit}"
 image="${VF_RABBITMQ_IMAGE:-rabbitmq:4-management}"
 port="${AMQP_TEST_PORT:-5672}"
 
+# Asked as the image's own user. As root, a question that arrives before the server has made its
+# .erlang.cookie makes that file as root, and the server then stops because it cannot read it.
+ask() { docker exec -u rabbitmq "$container" rabbitmq-diagnostics "$@"; }
+
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null)" = true ]; }
 
 ping() {
@@ -34,9 +38,9 @@ ping() {
   local have
   have="$(docker inspect -f '{{.Config.Image}}' "$container")"
   [ "$have" = "$image" ] || { echo "container $container runs $have, not $image"; return 1; }
-  docker exec "$container" rabbitmq-diagnostics -q ping
+  ask -q ping
   local version
-  version="$(docker exec "$container" rabbitmq-diagnostics -q server_version | tr -d '[:space:]')"
+  version="$(ask -q server_version | tr -d '[:space:]')"
   case "$version" in
     4.*) echo "RabbitMQ $version in $container ($image)" ;;
     *) echo "container $container reports RabbitMQ '$version', not 4.x"; return 1 ;;
@@ -53,7 +57,7 @@ case "${1:-}" in
         "$image" >/dev/null
     fi
     for _ in $(seq 1 90); do
-      if docker exec "$container" rabbitmq-diagnostics -q ping >/dev/null 2>&1; then
+      if ask -q ping >/dev/null 2>&1; then
         ping
         exit 0
       fi
